@@ -1,0 +1,455 @@
+// Package smartselect is the in-core telemetry + scoring layer added on top of
+// the Smart group (vernesong/mihomo fork). It records real-connection metrics,
+// exposes them over the controller API, adjusts Smart weights with an
+// explainable formula, and optionally kicks stalled connections.
+//
+// Design constraints: no protocol code is touched; all state lives here behind
+// one mutex taken only on connection close / API reads, never on the data path.
+package smartselect
+
+import (
+	"math"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// ---- global switches (set from Smart group options) ----
+
+var (
+	enabled     atomic.Bool // scoring adjustment + telemetry; default on
+	kickEnabled atomic.Bool // stall kick; default off
+	stallSecs   atomic.Int64
+)
+
+func init() {
+	enabled.Store(true)
+	stallSecs.Store(8)
+}
+
+// Configure applies group options. Any smart group may set them; last wins,
+// which matches single-config home use. enabled=false restores stock behaviour.
+func Configure(on, kick bool, stallSeconds int64) {
+	enabled.Store(on)
+	kickEnabled.Store(kick)
+	if stallSeconds > 0 {
+		stallSecs.Store(stallSeconds)
+	}
+}
+
+func Enabled() bool     { return enabled.Load() }
+func KickEnabled() bool { return kickEnabled.Load() }
+func StallSeconds() int64 {
+	if v := stallSecs.Load(); v > 0 {
+		return v
+	}
+	return 8
+}
+
+// ---- events ----
+
+type Event struct {
+	Time          time.Time `json:"time"`
+	Group         string    `json:"group"`
+	Node          string    `json:"node"`
+	Host          string    `json:"host"`
+	Network       string    `json:"network"`
+	ConnectMs     int64     `json:"connectMs"`
+	FirstByteMs   int64     `json:"firstByteMs"`
+	UploadBytes   int64     `json:"uploadBytes"`
+	DownloadBytes int64     `json:"downloadBytes"`
+	PeakDownMbps  float64   `json:"peakDownMbps"`
+	DurationMs    int64     `json:"durationMs"`
+	LossRate      float64   `json:"lossRate"`
+	Stalled       bool      `json:"stalled"`
+	Failed        bool      `json:"failed"`
+	Error         string    `json:"error,omitempty"`
+}
+
+type KickAudit struct {
+	Time       time.Time `json:"time"`
+	Group      string    `json:"group"`
+	Node       string    `json:"node"`
+	Host       string    `json:"host"`
+	StallSecs  int64     `json:"stallSecs"`
+	Downloaded int64     `json:"downloadedBytes"`
+	Reason     string    `json:"reason"`
+}
+
+const (
+	ringSize   = 1024
+	sampleCap  = 64 // per-node first-byte / throughput samples kept
+	siteCap    = 4096
+	cooldownOn = 5 * time.Minute // base dial-failure cooldown, escalates x2 per consecutive failure, cap 30m
+)
+
+type nodeAgg struct {
+	group, node   string
+	connections   int64
+	failures      int64
+	stalls        int64
+	firstByte     []float64 // ms samples
+	throughput    []float64 // Mbps samples (avg over conn)
+	peakDownMbps  float64
+	peakAt        time.Time
+	lastSeen      time.Time
+	cooldownUntil time.Time
+	consecFails   int64
+	successes     int64
+	lastFailNote  time.Time
+}
+
+type siteMem struct {
+	node  string
+	score float64
+	at    time.Time
+}
+
+var (
+	mu     sync.Mutex
+	ring   = make([]Event, 0, ringSize)
+	kicks  = make([]KickAudit, 0, 128)
+	nodes  = map[string]*nodeAgg{}
+	sites  = map[string]siteMem{}
+	events int64
+)
+
+func key(group, node string) string { return group + "\x00" + node }
+
+func cooldownFor(consec int64) time.Duration {
+	d := cooldownOn
+	for i := int64(1); i < consec && d < 30*time.Minute; i++ {
+		d *= 2
+	}
+	if d > 30*time.Minute {
+		d = 30 * time.Minute
+	}
+	return d
+}
+
+// NoteFailure is called synchronously at dial-failure time (before the async
+// stats record) so the very next selection already sees the cooldown.
+func NoteFailure(group, node string) {
+	if !enabled.Load() {
+		return
+	}
+	now := time.Now()
+	mu.Lock()
+	defer mu.Unlock()
+	k := key(group, node)
+	a := nodes[k]
+	if a == nil {
+		a = &nodeAgg{group: group, node: node}
+		nodes[k] = a
+	}
+	a.consecFails++
+	a.lastFailNote = now
+	a.cooldownUntil = now.Add(cooldownFor(a.consecFails))
+	a.lastSeen = now
+}
+
+// InCooldown reports whether the node recently failed dialing and must not be
+// selected while any non-cooled alternative exists.
+func InCooldown(group, node string) bool {
+	if !enabled.Load() {
+		return false
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	a := nodes[key(group, node)]
+	return a != nil && time.Now().Before(a.cooldownUntil)
+}
+
+// HasSuccess reports whether the node has a recorded successful connection
+// (cold-start preference over never-proven nodes).
+func HasSuccess(group, node string) bool {
+	mu.Lock()
+	defer mu.Unlock()
+	a := nodes[key(group, node)]
+	return a != nil && a.successes > 0
+}
+
+// Record stores one finished connection. Called on close / dial failure only.
+func Record(e Event) {
+	if !enabled.Load() {
+		return
+	}
+	if e.Time.IsZero() {
+		e.Time = time.Now()
+	}
+	// stall heuristic: uploaded something, waited, got (almost) nothing back
+	if !e.Failed && e.UploadBytes > 0 && e.DownloadBytes < 1024 && e.DurationMs > StallSeconds()*1000 {
+		e.Stalled = true
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	events++
+	if len(ring) >= ringSize {
+		ring = append(ring[:0], ring[1:]...)
+	}
+	ring = append(ring, e)
+
+	k := key(e.Group, e.Node)
+	a := nodes[k]
+	if a == nil {
+		a = &nodeAgg{group: e.Group, node: e.Node}
+		nodes[k] = a
+	}
+	a.connections++
+	a.lastSeen = e.Time
+	if e.Failed {
+		a.failures++
+		// NoteFailure (sync, at dial time) may already have set the cooldown
+		// for this same failure; do not escalate twice for one event.
+		if e.Time.Sub(a.lastFailNote) > 10*time.Second {
+			a.consecFails++
+			a.cooldownUntil = e.Time.Add(cooldownFor(a.consecFails))
+		}
+	} else if !e.Stalled {
+		a.successes++
+		a.consecFails = 0
+		a.cooldownUntil = time.Time{}
+	}
+	if e.Stalled {
+		a.stalls++
+		a.cooldownUntil = e.Time.Add(cooldownOn)
+	}
+	if e.FirstByteMs > 0 {
+		a.firstByte = appendSample(a.firstByte, float64(e.FirstByteMs))
+	}
+	if e.DurationMs > 500 && e.DownloadBytes > 0 {
+		mbps := float64(e.DownloadBytes) * 8 / (float64(e.DurationMs) / 1000) / 1e6
+		a.throughput = appendSample(a.throughput, mbps)
+	}
+	if e.PeakDownMbps > a.peakDownMbps || e.Time.Sub(a.peakAt) > 30*time.Minute {
+		if e.PeakDownMbps > 0 {
+			a.peakDownMbps = e.PeakDownMbps
+			a.peakAt = e.Time
+		}
+	}
+	// site memory: remember the node that served this host well
+	if e.Host != "" && !e.Failed && !e.Stalled && e.FirstByteMs > 0 {
+		score := 1000.0 / (1000.0 + float64(e.FirstByteMs))
+		if old, ok := sites[e.Host]; !ok || score >= old.score || e.Time.Sub(old.at) > time.Hour {
+			if len(sites) < siteCap || ok {
+				sites[e.Host] = siteMem{node: e.Node, score: score, at: e.Time}
+			}
+		}
+	}
+}
+
+func appendSample(s []float64, v float64) []float64 {
+	if len(s) >= sampleCap {
+		s = append(s[:0], s[1:]...)
+	}
+	return append(s, v)
+}
+
+func median(s []float64) float64 {
+	if len(s) == 0 {
+		return 0
+	}
+	c := append([]float64(nil), s...)
+	sort.Float64s(c)
+	n := len(c)
+	if n%2 == 1 {
+		return c[n/2]
+	}
+	return (c[n/2-1] + c[n/2]) / 2
+}
+
+// jitterMs is MAD of first-byte samples, capped at 20ms of penalty-equivalent
+// (brief: 抖动惩罚封顶 20). Returned in ms, cap applied by caller formula.
+func jitterMs(s []float64) float64 {
+	if len(s) < 3 {
+		return 0
+	}
+	med := median(s)
+	dev := make([]float64, len(s))
+	for i, v := range s {
+		dev[i] = math.Abs(v - med)
+	}
+	return median(dev) * 1.4826
+}
+
+// ---- scoring ----
+
+type ScoreInput struct {
+	Group, Node, Host string
+	BaseWeight        float64 // stock Smart weight (0 = not enough samples)
+	ConnectMs         int64
+	LatencyMs         int64 // first-byte EMA from Smart stats
+	LossRate          float64
+	Failed            bool
+}
+
+// AdjustWeight blends the stock weight with the explainable smartselect
+// formula. When disabled it returns BaseWeight unchanged (one-key rollback).
+func AdjustWeight(in ScoreInput) float64 {
+	if !enabled.Load() {
+		return in.BaseWeight
+	}
+	now := time.Now()
+	mu.Lock()
+	a := nodes[key(in.Group, in.Node)]
+	var fbMed, jit, peak float64
+	var peakAt, cooldownUntil time.Time
+	var stalls int64
+	if a != nil {
+		fbMed = median(a.firstByte)
+		jit = jitterMs(a.firstByte)
+		peak, peakAt, cooldownUntil, stalls = a.peakDownMbps, a.peakAt, a.cooldownUntil, a.stalls
+	}
+	site, hasSite := sites[in.Host]
+	mu.Unlock()
+
+	lat := float64(in.LatencyMs)
+	if fbMed > 0 {
+		lat = fbMed
+	}
+	if lat <= 0 {
+		lat = float64(in.ConnectMs)
+	}
+	// effective delay: latency + jitter penalty (capped 20ms) + loss penalty
+	// (1% loss ~= +12.8ms, i.e. 1280ms at 100%)
+	jitterPenalty := math.Min(jit, 20)
+	lossPenalty := in.LossRate * 1280
+	eff := lat + jitterPenalty + lossPenalty
+	factor := math.Exp(-eff / 1500.0) // 0..1, same scale family as stock
+
+	w := in.BaseWeight
+	if w <= 0 {
+		w = factor * 0.6 // cold node: usable but below proven nodes
+	} else {
+		w = w*0.7 + factor*0.3
+	}
+
+	// passive bandwidth bonus, narrowed + decayed; zero during cooldown
+	// (冷却禁带宽抵扣: a cooling-down node cannot buy its way back with speed)
+	inCooldown := now.Before(cooldownUntil)
+	if !inCooldown && peak > 0 {
+		ageMin := now.Sub(peakAt).Minutes()
+		decay := math.Exp(-ageMin / 30.0)
+		switch {
+		case peak >= 80:
+			w += 0.02 * decay
+		case peak >= 40:
+			w += 0.01 * decay
+		}
+	}
+	if inCooldown {
+		// hard floor: a node that just failed to dial must rank below every
+		// live node and below smart.AllowedWeight (0.4), not merely -0.05.
+		if w > 0.05 {
+			w = 0.05
+		}
+	}
+	// recent stalls hurt, capped
+	if stalls > 0 {
+		w -= math.Min(float64(stalls)*0.01, 0.05)
+	}
+	// site memory bonus
+	if hasSite && in.Host != "" && site.node == in.Node && now.Sub(site.at) < 6*time.Hour {
+		w += 0.02 * site.score
+	}
+	if in.Failed {
+		w *= 0.1
+		if w > 0.05 {
+			w = 0.05
+		}
+	}
+	if w < 0 {
+		w = 0
+	}
+	if w > 1.5 {
+		w = 1.5
+	}
+	return w
+}
+
+// ---- API snapshots ----
+
+type NodeMetrics struct {
+	Group             string    `json:"group"`
+	Node              string    `json:"node"`
+	Connections       int64     `json:"connections"`
+	Failures          int64     `json:"failures"`
+	FailureRate       float64   `json:"failureRate"`
+	Stalls            int64     `json:"stalls"`
+	FirstByteMedMs    float64   `json:"firstByteMedianMs"`
+	JitterMs          float64   `json:"jitterMs"`
+	ThroughputMedMbps float64   `json:"throughputMedianMbps"`
+	PeakDownMbps      float64   `json:"peakDownMbps"`
+	InCooldown        bool      `json:"inCooldown"`
+	LastSeen          time.Time `json:"lastSeen"`
+}
+
+func Metrics() map[string]any {
+	mu.Lock()
+	defer mu.Unlock()
+	now := time.Now()
+	out := make([]NodeMetrics, 0, len(nodes))
+	for _, a := range nodes {
+		fr := 0.0
+		if a.connections > 0 {
+			fr = float64(a.failures) / float64(a.connections)
+		}
+		out = append(out, NodeMetrics{
+			Group: a.group, Node: a.node, Connections: a.connections,
+			Failures: a.failures, FailureRate: fr, Stalls: a.stalls,
+			FirstByteMedMs: median(a.firstByte), JitterMs: jitterMs(a.firstByte),
+			ThroughputMedMbps: median(a.throughput), PeakDownMbps: a.peakDownMbps,
+			InCooldown: now.Before(a.cooldownUntil), LastSeen: a.lastSeen,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Group != out[j].Group {
+			return out[i].Group < out[j].Group
+		}
+		return out[i].Node < out[j].Node
+	})
+	return map[string]any{
+		"enabled": enabled.Load(), "kickEnabled": kickEnabled.Load(),
+		"stallSeconds": StallSeconds(), "totalEvents": events,
+		"nodes": out, "kicks": append([]KickAudit(nil), kicks...),
+	}
+}
+
+func Events(limit int) []Event {
+	mu.Lock()
+	defer mu.Unlock()
+	if limit <= 0 || limit > len(ring) {
+		limit = len(ring)
+	}
+	out := make([]Event, 0, limit)
+	for i := len(ring) - 1; i >= len(ring)-limit && i >= 0; i-- {
+		out = append(out, ring[i])
+	}
+	return out
+}
+
+func RecordKick(k KickAudit) {
+	if k.Time.IsZero() {
+		k.Time = time.Now()
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(kicks) >= 128 {
+		kicks = append(kicks[:0], kicks[1:]...)
+	}
+	kicks = append(kicks, k)
+	if a := nodes[key(k.Group, k.Node)]; a != nil {
+		a.stalls++
+		a.cooldownUntil = k.Time.Add(cooldownOn)
+	}
+}
+
+// Reset clears state (tests).
+func Reset() {
+	mu.Lock()
+	defer mu.Unlock()
+	ring, kicks = ring[:0], kicks[:0]
+	nodes, sites = map[string]*nodeAgg{}, map[string]siteMem{}
+	events = 0
+}

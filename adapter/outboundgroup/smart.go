@@ -32,6 +32,7 @@ import (
 	"github.com/metacubex/mihomo/component/smart"
 	"github.com/metacubex/mihomo/component/smart/lightgbm"
 	"github.com/metacubex/mihomo/component/smart/tcpstats"
+	"github.com/metacubex/mihomo/component/smartselect"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/constant/provider"
 	"github.com/metacubex/mihomo/log"
@@ -93,6 +94,11 @@ type SmartOption struct {
 	SampleRate     float64 `group:"sample-rate,omitempty"`
 	PreferASN      bool    `group:"prefer-asn,omitempty"`
 	Tolerance      uint16  `group:"tolerance,omitempty"`
+	// smartselect layer (in-core telemetry + explainable scoring + stall kick).
+	// Scoring is ON by default; smartselect-disable restores stock behaviour.
+	SmartSelectDisable bool  `group:"smartselect-disable,omitempty"`
+	SmartSelectKick    bool  `group:"smartselect-kick,omitempty"`
+	SmartSelectStall   int64 `group:"smartselect-stall-seconds,omitempty"`
 }
 
 type Smart struct {
@@ -227,6 +233,7 @@ func NewSmart(option GroupCommonOption, smartOption SmartOption, emptyFallback C
 		s.applyPolicyPriority(smartOption.PolicyPriority)
 	}
 
+	smartselect.Configure(!smartOption.SmartSelectDisable, smartOption.SmartSelectKick, smartOption.SmartSelectStall)
 	s.InitSmart()
 
 	return s, nil
@@ -325,6 +332,7 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 					return nil, err
 				}
 				finalErr = err
+				smartselect.NoteFailure(s.Name(), proxy.Name())
 				go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err)
 				continue
 			}
@@ -416,6 +424,8 @@ func (s *Smart) singleDialContext(ctx context.Context, proxy C.Proxy, metadata *
 			return nil, connectTime, err
 		}
 		if !errors.Is(err, context.Canceled) && ctx.Err() == nil {
+			// synchronous cooldown so the next selection skips this node at once
+			smartselect.NoteFailure(s.Name(), proxy.Name())
 			// metadata may be re-written by a later retry's selectProxies.
 			go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err)
 		}
@@ -584,11 +594,17 @@ func (s *Smart) WrapConnWithMetric(c C.Conn, proxy C.Proxy, metadata *C.Metadata
 		}
 	})
 
-	return s.registerClosureMetricsCallback(
+	wrapped := s.registerClosureMetricsCallback(
 		c, proxy, metadata, connectTime,
 		&firstReadLatency, &firstReadErr,
 		&observedReadErr, &observedWriteErr,
 	)
+	if smartselect.KickEnabled() {
+		var closed atomic.Bool
+		wrapped = callback.NewCloseCallbackConn(wrapped, func() { closed.Store(true) })
+		go s.watchStall(wrapped, proxy, metadata, &closed)
+	}
+	return wrapped
 }
 
 func (s *Smart) WrapPacketConnWithMetric(pc C.PacketConn, proxy C.Proxy, metadata *C.Metadata, connectTime int64) C.PacketConn {
@@ -720,6 +736,14 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 		if proxy == nil || blockedNodes[name] || !proxy.AliveForTestUrl(s.testUrl) || (isUDP && !proxy.SupportUDP()) {
 			continue
 		}
+		if smartselect.InCooldown(s.Name(), name) {
+			// recently failed to dial: never selected while alternatives exist
+			// (last-resort padding below may still use it if everything cooled)
+			if i == 0 {
+				softSkipped = true
+			}
+			continue
+		}
 		w := 0.0
 		if weights != nil && i < len(weights) {
 			w = weights[i]
@@ -761,6 +785,8 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 	type sortKey struct {
 		delay     uint16
 		suspected bool
+		cooled    bool
+		proven    bool
 		factor    float64
 		index     int
 	}
@@ -775,6 +801,8 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 			delay:     p.LastDelayForTestUrl(s.testUrl),
 			index:     i,
 			suspected: s.exitWatch.Suspected(wildcardTarget, p.Name()),
+			cooled:    smartselect.InCooldown(s.Name(), p.Name()),
+			proven:    smartselect.HasSuccess(s.Name(), p.Name()),
 		}
 		if hasPriority {
 			key.factor = s.getPriorityFactor(p.Name())
@@ -784,8 +812,14 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 
 	// delays within the tolerance count as equal, so a jittering delay does not reorder the list
 	less := func(a, b sortKey) bool {
+		if a.cooled != b.cooled {
+			return !a.cooled
+		}
 		if a.suspected != b.suspected {
 			return !a.suspected
+		}
+		if a.proven != b.proven {
+			return a.proven
 		}
 		if hasPriority && a.factor != b.factor {
 			return a.factor > b.factor
@@ -800,6 +834,9 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 			if diff <= s.tolerance {
 				return a.index < b.index
 			}
+		}
+		if (a.delay == 0) != (b.delay == 0) {
+			return b.delay == 0
 		}
 		if a.delay != b.delay {
 			return a.delay < b.delay
@@ -819,6 +856,9 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 			}
 		}
 		if blockedNodes[name] {
+			continue
+		}
+		if smartselect.InCooldown(s.Name(), name) {
 			continue
 		}
 		if !kp.proxy.AliveForTestUrl(s.testUrl) || (isUDP && !kp.proxy.SupportUDP()) {
@@ -1590,6 +1630,23 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	} else {
 		calculatedWeight, ModelPredicted = smart.CalculateWeight(input, priorityFactor)
 	}
+	// smartselect: explainable adjustment (jitter cap, loss 1%~=12.8ms,
+	// cooldown blocks bandwidth bonus, site memory). No-op when disabled.
+	// smartselect telemetry first, so a failure's cooldown is already in
+	// effect when the weight below is computed for this same event.
+	smartselect.Record(smartselect.Event{
+		Group: s.Name(), Node: proxyName, Host: metadata.Host,
+		Network: metadata.NetWork.String(), ConnectMs: connectTime,
+		FirstByteMs: latency, UploadBytes: uploadTotal, DownloadBytes: downloadTotal,
+		PeakDownMbps: float64(maxDownloadRate) * 8 / 1e6,
+		DurationMs:   connectionDuration, LossRate: emaLossRate,
+		Failed: err != nil, Error: errString(err),
+	})
+	calculatedWeight = smartselect.AdjustWeight(smartselect.ScoreInput{
+		Group: s.Name(), Node: proxyName, Host: metadata.Host,
+		BaseWeight: calculatedWeight, ConnectMs: connectTime,
+		LatencyMs: latency, LossRate: emaLossRate, Failed: err != nil,
+	})
 
 	// a pinned group and a force-closed connection never reach the host checks, so their
 	// snapshot is not read at all
@@ -1629,6 +1686,10 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	// loss needs a second strike; a stall is witnessed by the connection itself, and its
 	// record stays host scoped: it neither closes the target's connections nor drops the pin
 	needsConfirm := blockCode == blockCodeLoss || blockCode == blockCodeStalled
+	if err != nil {
+		// a node that just failed to dial must not stay pinned for this target
+		s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
+	}
 	if failedBlock || (isDegraded && !needsConfirm) {
 		if failedBlock && blockCode == blockCodeLoss {
 			log.Debugln("[Smart] Connection Group: [%s] - Node: [%s] - Address: [%s] repeated strike confirmed, node excluded for the target",
@@ -1661,6 +1722,56 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	// so a console level above debug does not mean the line is unwanted
 	s.logConnectionStats(err, statsSnapshot, metadata, calculatedWeight/priorityFactor, priorityFactor, addressDisplay, proxyName,
 		connectTime, latency, uploadTotalMB, downloadTotalMB, maxUploadRateKB, maxDownloadRateKB, connectionDuration, ModelPredicted, lossRate, cumulLossRate)
+}
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+// watchStall kicks a connection whose download has not grown for the stall
+// window while it had uploaded data. Only runs when smartselect-kick is on.
+func (s *Smart) watchStall(c C.Conn, proxy C.Proxy, metadata *C.Metadata, closed *atomic.Bool) {
+	stall := time.Duration(smartselect.StallSeconds()) * time.Second
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	var lastDown int64 = -1
+	var lastGrow time.Time
+	start := time.Now()
+	for range ticker.C {
+		if closed.Load() {
+			return
+		}
+		tracker := statistic.DefaultManager.Get(metadata.UUID)
+		if tracker == nil {
+			if time.Since(start) > stall*3 {
+				return
+			}
+			continue
+		}
+		info := tracker.Info()
+		down := info.DownloadTotal.Load()
+		up := info.UploadTotal.Load()
+		now := time.Now()
+		if lastDown < 0 || down != lastDown {
+			lastDown = down
+			lastGrow = now
+			continue
+		}
+		if up > 0 && now.Sub(lastGrow) >= stall && now.Sub(start) >= stall {
+			smartselect.RecordKick(smartselect.KickAudit{
+				Group: s.Name(), Node: proxy.Name(), Host: metadata.Host,
+				StallSecs: smartselect.StallSeconds(), Downloaded: down,
+				Reason: "download stalled",
+			})
+			log.Warnln("[SmartSelect] kick stalled connection group=[%s] node=[%s] host=[%s] downloaded=%d",
+				s.Name(), proxy.Name(), metadata.Host, down)
+			_ = c.Close()
+			return
+		}
+	}
 }
 
 func (s *Smart) registerClosureMetricsCallback(c C.Conn, proxy C.Proxy, metadata *C.Metadata, connectTime int64, firstReadLatency *atomic.Int64, firstReadErr *atomic.TypedValue[error], observedReadErr *atomic.TypedValue[error], observedWriteErr *atomic.TypedValue[error]) C.Conn {
