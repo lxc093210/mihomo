@@ -1,0 +1,56 @@
+# mihomo-smartselect 魔改内核
+
+Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支，基于 MetaCubeX/mihomo），只跟 Alpha 分支。
+目标：把「节点智选」的评分与踢断逻辑搬进内核，拿到真实连接数据，实现 Surge 式选节点。选节点标准：只看速度和稳定，倍率不考虑。
+
+## 功能特点
+
+### 1. 真实连接遥测（component/smartselect）
+- 记录每条 smart 组真实连接：节点、目标域名、首字节耗时、上下行字节、峰值吞吐、停滞、失败。
+- 只读 API：`GET /smartselect/metrics`（每节点聚合：连接数、失败率、首字节中位、抖动、吞吐中位/峰值、是否冷却）、`GET /smartselect/events`（最近事件）。
+- 性能开销小，连接结束时记录，不阻塞拨号路径。
+
+### 2. 智选评分进 smart 组权重
+- 抖动惩罚封顶 20ms；丢包约 1% ≈ +12.8ms。
+- 冷却期禁止带宽加分抵扣；被动带宽加分收窄并带时间衰减。
+- 站点记忆：同域名上次好用节点加分，慢传输同站自比免责。
+- 不依赖 LightGBM（`uselightgbm: false`），评分可解释、可审计。
+- 一键回滚：配置 `smartselect-disable: true` 回到上游原行为。
+
+### 3. 拨号失败硬冷却（b 版关键修复）
+- 拨号失败**同步**记冷却：立即 5 分钟，连续失败翻倍至 30 分钟，成功清零。下一次选择就跳过，不等异步统计。
+- 冷却节点权重硬地板 0.05，选择全路径排除冷却节点（全组都冷却才兜底）。
+- 失败记录在权重计算之前，失败立即删站点 pin，避免反复撞同一死入口。
+- 冷启动排序：冷却垫底、有成功记录优先、无探针数据垫底。
+
+### 4. 停滞踢断（默认关）
+- 配置 `smartselect-kick: true` 开启；停滞窗口可配（默认 8 秒）。
+- 内核内关闭停滞连接触发客户端重连到更优节点；每次踢断写审计（metrics 的 kicks 数组 + 日志）。
+
+## 部署（OpenWrt + OpenClash）
+- 编译：Go 1.26，`CGO_ENABLED=0 GOAMD64=v1 go build -tags with_gvisor`，linux-amd64。
+- OpenClash 每次重启把 `/etc/openclash/clash` 软链重置回 `core/clash_meta`，魔改内核必须装到 `core/clash_meta` 位置，只切软链无效。
+- 面板里点「内核更新」会冲掉魔改版，不要点。
+- Smart 覆写保持开（smart_enable=1），LightGBM 关、数据收集关、容差 100、自动切换关、ASN 优先关。
+- 回滚：原内核备份 mv 回 `core/clash_meta` 再重启 OpenClash。
+
+## 维护约定（给后续维护的智能体/人）
+1. 每次改动必须更新本文件「更新日志」，写清改了什么、为什么、验证证据。
+2. 改动面最小化：新代码放 `component/smartselect/` 独立包，`smart.go` 只留钩子，不改协议 outbound 实现，方便跟上游 merge。
+3. 上游 merge 每月跟一次 vernesong Alpha；冲突扩散到协议层时停下来报告。
+4. 交付标准：源码 + 编译二进制 + 验证证据（单测/API 返回/日志），不接受只报「能跑」。
+5. 选节点问题不许以「关 Smart 覆写」代替修内核。
+
+## 更新日志
+
+### alpha-smartselect-20261220b（2026-12-20 03:11，路由器现行版）
+- 修复 a 版冷启动选中死节点（硅谷 Reality 8443 入口）致 AI 组掉线。
+- 根因：冷启动无统计按配置顺序选、失败惩罚太轻压不住可用线、站点 pin 绕过权重过滤且失败不掉 pin。
+- 改动：拨号失败同步硬冷却（5 分钟起、翻倍至 30 分钟、成功清零）、冷却权重硬地板 0.05 + 全路径排除、失败删 pin、冷启动优先有成功记录者。
+- 验证：本地死+活 smart 组实测死节点失败 1 次即冷却、5 次请求全走活节点；路由器 AI 组走硅谷 HY2 零失败，chatgpt.com 200、gstatic 204，无新 8443 timeout。
+
+### alpha-smartselect-20261220（2026-12-20 01:46，a 版，已被 b 版取代）
+- 首版：遥测 API、智选评分进权重、踢断开关与审计。
+- 修复上游 Alpha 一处编译错误（BuildWebsocketHandshakeState 少传参，1 行）。
+- 验证：单测 3/3、vet 通过、最小配置代理 5 次 200、停滞踢断实测 5 秒触发。
+- 已知问题：冷启动选死节点（b 版已修）。
