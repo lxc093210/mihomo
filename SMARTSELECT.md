@@ -48,6 +48,13 @@ Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支�
 
 ## 更新日志
 
+### alpha-smartselect-20261220f（2026-12-20，远端目标死 IP 误判节点故障修复）
+- 问题：远端代理回报的目标站错误 `remote error:` 被误判为代理节点故障，连坐硬冷却。线上证据：03:17:41 硅谷自动 01｜硅谷 HY2 访问 174.132.167.252:443 报 `remote error: open connection to ... i/o timeout` 被踢进 5 分钟硬冷却，21 秒后 00｜硅谷 抗抖FEC 访问同一目标报完全相同错误，证明节点正常、目标不可达。
+- 改法：`component/smartselect/smartselect.go` 新增 `IsRemoteTargetError`/`NoteDialError` 分类——`remote error:` 及远端回报的 rejected/host unreachable/no route to host/connection refused 属目标站问题，同步路径（`smart.go` 两处拨号失败钩子改传 err）不进硬冷却，`Record()` 不累计节点故障率、不删站点 pin、也不算成功（不清除已有冷却）；同连接重试保留（防该节点出口被目标单独拉黑）。代理入口自身拨号失败（`connect error: dial tcp <vps>:... i/o timeout`、TLS 握手失败）保持 5 分钟硬冷却+全路径排除+删 pin 不变。
+- 验证：
+  - 单测新增 `TestRemoteTargetErrorNotNodeFailure`：remote error 同步/Record 均不冷却、不抬 Failures；入口拨号超时仍立即 InCooldown；`go test ./component/smartselect/...` 全过，`go vet ./component/smartselect/... ./adapter/outboundgroup/...` 通过。
+  - 部署：路由器备份 e 版 `clash_meta.bak-smartselect-e`，f 版装 `core/clash_meta` 重启 OpenClash，`/version`=`alpha-smartselect-20261220f`，metrics enabled、kick 关、lossPenaltyMs=12.8，chatgpt 200、gstatic 204。
+
 ### alpha-smartselect-20261220e（2026-12-20，WS 正常关闭误判 + 冷启动锁死修复）
 - 问题 1：`ws closed: 1000` 正常关闭被误判失败。线上证据：香港自动 05｜香港 SaaS googlevideo 连接 dl=4986、峰值 429.6 Mbps 却 fail=true，失败率被拉到 15.4%。改法仅 `component/smartselect/smartselect.go`：`Record()` 开头若 `Failed && DownloadBytes>0` 且错误含正常关闭（ws closed: 1000/1001、EOF、use of closed network connection、context canceled，忽略大小写）置 `Failed=false`，不记失败、不冷却、不删站点 pin。
 - 问题 2：新 Smart 组三毛-自动冷启动锁死配置第 1 个慢节点（33 节点含 60~80ms 亚太专线，连接全锁美国凤凰城 ttfb≈194ms）。根因：排序 proven 绝对优先于探针延迟 + pin 首选不重排。改法：候选排序抽到 `smartselect.LessCandidate`，探针延迟已知且差超过容差时低延迟优先探索，容差内/延迟未知仍 proven 优先（保留 b 版防死节点）；`smart.go` 冷/pin 路径（无权重）对优选集按此重排，权重路径不动；硬冷却/全路径排除/同连接重试不变。

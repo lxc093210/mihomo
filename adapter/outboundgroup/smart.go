@@ -366,7 +366,7 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 					smartselect.NoteRetry(false)
 				}
 				finalErr = err
-				smartselect.NoteFailure(s.Name(), proxy.Name())
+				smartselect.NoteDialError(s.Name(), proxy.Name(), err.Error())
 				s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
 				go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err)
 				continue
@@ -463,7 +463,7 @@ func (s *Smart) singleDialContext(ctx context.Context, proxy C.Proxy, metadata *
 		}
 		if !errors.Is(err, context.Canceled) && ctx.Err() == nil {
 			// synchronous cooldown so the next selection skips this node at once
-			smartselect.NoteFailure(s.Name(), proxy.Name())
+			smartselect.NoteDialError(s.Name(), proxy.Name(), err.Error())
 			// metadata may be re-written by a later retry's selectProxies.
 			go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err)
 		}

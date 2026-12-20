@@ -305,3 +305,47 @@ func TestColdStartExploresFasterNode(t *testing.T) {
 		t.Fatal("unknown-delay node must not beat proven")
 	}
 }
+
+func TestRemoteTargetErrorNotNodeFailure(t *testing.T) {
+	Reset()
+	Configure(true, false, true, 8, 0)
+	remoteErr := "remote error: open connection to 174.132.167.252:443 using outbound/direct[direct]: dial tcp 174.132.167.252:443: i/o timeout"
+	// sync path: no cooldown
+	if NoteDialError("硅谷自动", "01｜硅谷 HY2", remoteErr) {
+		t.Fatal("remote target error must not apply cooldown")
+	}
+	if InCooldown("硅谷自动", "01｜硅谷 HY2") {
+		t.Fatal("remote target error must not cool node down")
+	}
+	// async Record path: no failure count, no cooldown
+	Record(Event{Group: "硅谷自动", Node: "01｜硅谷 HY2", Network: "tcp", FirstByteMs: 5153, Failed: true, Error: remoteErr})
+	if InCooldown("硅谷自动", "01｜硅谷 HY2") {
+		t.Fatal("recorded remote target error must not cool node down")
+	}
+	for _, n := range Metrics()["nodes"].([]NodeMetrics) {
+		if n.Node == "01｜硅谷 HY2" && (n.Failures != 0 || n.FailureRate != 0) {
+			t.Fatalf("remote target error counted as node failure: %+v", n)
+		}
+	}
+	// variants from remote report
+	for _, e := range []string{"remote error: connection refused", "remote: host unreachable", "open connection to 1.2.3.4:443: no route to host"} {
+		if !IsRemoteTargetError(e) {
+			t.Fatalf("should classify as remote target error: %s", e)
+		}
+	}
+	// local entry dial failure still hard-cools immediately
+	entryErr := "connect error: dial tcp 104.233.234.71:8443: i/o timeout"
+	if IsRemoteTargetError(entryErr) {
+		t.Fatal("entry dial timeout must not be remote target error")
+	}
+	if !NoteDialError("硅谷自动", "04｜硅谷 Reality备", entryErr) {
+		t.Fatal("entry dial failure must apply cooldown")
+	}
+	if !InCooldown("硅谷自动", "04｜硅谷 Reality备") {
+		t.Fatal("entry dial failure must be InCooldown immediately")
+	}
+	Record(Event{Group: "硅谷自动", Node: "dead", Failed: true, Error: entryErr})
+	if !InCooldown("硅谷自动", "dead") {
+		t.Fatal("recorded entry failure must cool down")
+	}
+}

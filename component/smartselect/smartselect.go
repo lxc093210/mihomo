@@ -160,6 +160,44 @@ func cooldownFor(consec int64) time.Duration {
 	return d
 }
 
+// IsRemoteTargetError reports whether err was reported back by the remote
+// proxy about the target (e.g. sing-box style "remote error: open connection
+// to <target>: i/o timeout"), meaning the proxy node itself was reachable
+// and the target is dead. Such errors must not cool the node down or count
+// against its failure rate; the caller may still retry another node in the
+// same connection in case this node's egress is blocked by the target.
+// Local entry dial failures ("connect error: dial tcp <vps>: ...", TLS
+// handshake errors) are NOT remote target errors and keep hard cooldown.
+func IsRemoteTargetError(err string) bool {
+	e := strings.ToLower(err)
+	if strings.Contains(e, "remote error:") {
+		return true
+	}
+	// Other remote-reported target errors, but only when they are not a
+	// local entry dial failure (which carries "connect error: dial ...").
+	if strings.Contains(e, "connect error:") {
+		return false
+	}
+	for _, s := range []string{
+		"rejected", "host unreachable", "no route to host", "connection refused",
+	} {
+		if strings.Contains(e, s) && (strings.Contains(e, "remote") || strings.Contains(e, "open connection to")) {
+			return true
+		}
+	}
+	return false
+}
+
+// NoteDialError is NoteFailure with error classification: remote-reported
+// target errors do not trigger cooldown. Returns true if cooldown applied.
+func NoteDialError(group, node, err string) bool {
+	if IsRemoteTargetError(err) {
+		return false
+	}
+	NoteFailure(group, node)
+	return true
+}
+
 // NoteFailure is called synchronously at dial-failure time (before the async
 // stats record) so the very next selection already sees the cooldown.
 func NoteFailure(group, node string) {
@@ -297,6 +335,10 @@ func Record(e Event) {
 	if e.Failed && e.DownloadBytes > 0 && isNormalClose(e.Error) {
 		e.Failed = false
 	}
+	// Remote-reported target error: node was reachable, target is dead.
+	// Neutral for the node: no failure count, no cooldown, no pin drop,
+	// and not a success either (must not clear an existing cooldown).
+	remoteTarget := e.Failed && IsRemoteTargetError(e.Error)
 	if e.Time.IsZero() {
 		e.Time = time.Now()
 	}
@@ -323,7 +365,7 @@ func Record(e Event) {
 	}
 	a.connections++
 	a.lastSeen = e.Time
-	if e.Failed {
+	if e.Failed && !remoteTarget {
 		a.failures++
 		// NoteFailure (sync, at dial time) may already have set the cooldown
 		// for this same failure; do not escalate twice for one event.
@@ -380,7 +422,7 @@ func Record(e Event) {
 	}
 	// failure drops every site-memory pin pointing at the failed node for
 	// this group + host/suffix/ASN, so it cannot be re-pinned by stale memory.
-	if e.Failed && e.Host != "" {
+	if e.Failed && !remoteTarget && e.Host != "" {
 		for _, sk := range SiteKeys(e.Host, e.ASN) {
 			mk := siteMapKey(e.Group, sk)
 			if old, ok := sites[mk]; ok && old.node == e.Node {
