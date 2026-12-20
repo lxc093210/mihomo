@@ -54,6 +54,10 @@ Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支�
 
 ## 更新日志
 
+### 已下机（2026-12-20 22:35，用户决定暂停、待继续研究）
+- 用户评估魔改内核还有很长的路要研究，令把 OpenClash 里的魔改内核删掉。已用 OpenClash 自带 `openclash_core.sh Smart` 下载官方 Smart 内核替换 `core/clash_meta`（脚本先下载、gzip 校验、解压到临时文件并 `-v` 验证后才替换），删除 `/etc/openclash/smartselect_state.json`，重启 OpenClash。订阅、分流、策略组未改动，Smart 覆写保持开。
+- 验证：`/version`=`alpha-smart-gdaf3ad0`（官方版），`/smartselect/metrics`=404（魔改 API 已消失），9 个自动组仍为 Smart 类型，经代理 chatgpt 200、gstatic 204，`core/` 只有官方 `clash_meta`、无魔改残留。仓库与源码保留，待研究成熟再上机。
+
 ### alpha-smartselect-20261220j（2026-12-20，失败衰减 + 状态封顶）
 - 问题 1：失败计数不衰减，香港自动中午 13:01 旧失败（02 SaaS备 47.7%）晚高峰仍挂着，持久化后跨重启旧账永不消。改法：connections/failures 改衰减计数，failures 半衰期 6h、connections 半衰期 24h（失败忘得更快，闲置节点失败率才真降；新事件先衰减旧账再全额计数），Record/NoteFailure/Metrics/落盘时应用，加载 state 时按 lastSeen 距今先衰减；connections/failures 随 state 持久化。硬冷却与 consecFails 语义不变、不衰减。
 - 问题 2：状态文件 133.5KB，sites 788 条占 108.1KB（81%）。改法：siteCap 4096→500，超限按 lastSeen LRU 淘汰最旧 + 超期（>6h）清理，Record/落盘/加载都执行；nodes 上限 256 LRU，内存样本封顶 64、持久化样本每节点封顶 32。
