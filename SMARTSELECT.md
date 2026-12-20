@@ -48,6 +48,11 @@ Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支�
 
 ## 更新日志
 
+### alpha-smartselect-20261220h（2026-12-20，0 字节下载首字节样本根治）
+- 问题：g 版验收通过（remote error 已完全中性），但 02/04｜硅谷 Reality 仍有一条 ttfb≈5157ms。原始事件 `dl=0 dur=5165ms ttfb=5165ms fail=false err=""`：VLESS Reality 遇死 IP 远端直接发 0 字节 EOF，上游把等 EOF 的 5.1 秒记成了 firstByteMs，`Record()` 无条件写入首字节样本拖歪冷节点权重。
+- 改法：仅 `component/smartselect/smartselect.go` 1 行——写入首字节样本改为 `if e.FirstByteMs > 0 && e.DownloadBytes > 0`，0 字节下载绝不计入 firstByte 延迟样本。
+- 验证：新增单测 `TestZeroDownloadFirstByteNotSampled`（FirstByteMs=5165、DownloadBytes=0 不写入 FirstByteMedMs、样本数不变）；`go test ./component/smartselect/...` 全过，vet 两包通过。部署：备份 g 版 `clash_meta.bak-smartselect-g`，h 版装 `core/clash_meta` 重启，`/version`=`alpha-smartselect-20261220h`，metrics 正常 kick 关，chatgpt 200、gstatic 204。
+
 ### alpha-smartselect-20261220g（2026-12-20，remote error 中性化补漏）
 - 问题：f 版 `Record()` 的 `else if !e.Stalled` 漏了 `&& !remoteTarget`，远端目标错误仍误走 `successes++` 并清零已有 `cooldownUntil`，且把目标超时首字节（如 5144ms）写进 `firstByte` 中位数样本拖歪冷节点权重。线上证据：硅谷 Reality/Reality备 各一条首字节 5144/5147ms、dl=0 的 remote error 记录进了统计。
 - 改法：仅 `component/smartselect/smartselect.go`——`Record()` 将事件写入 ring 之后若 `remoteTarget` 直接 return，绝对中性：保留事件审计，不增 connections/failures/successes、不清冷却、不写 firstByte/throughput/sites。第 2 条（remote error 同连接重试）与第 3 条（三毛 pin）核对后不改。

@@ -399,7 +399,7 @@ func Record(e Event) {
 			a.cooldownUntil = e.Time.Add(cooldownOn)
 		}
 	}
-	if e.FirstByteMs > 0 {
+	if e.FirstByteMs > 0 && e.DownloadBytes > 0 {
 		a.firstByte = appendSample(a.firstByte, float64(e.FirstByteMs))
 	}
 	if e.DurationMs > 500 && e.DownloadBytes > 0 {

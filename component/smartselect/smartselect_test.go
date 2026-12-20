@@ -382,3 +382,20 @@ func TestRemoteTargetErrorNeutralInCooldown(t *testing.T) {
 		t.Fatal("remote target event must remain auditable in Events()")
 	}
 }
+
+func TestZeroDownloadFirstByteNotSampled(t *testing.T) {
+	Reset()
+	Configure(true, false, true, 8, 0)
+	Record(Event{Group: "硅谷自动", Node: "02｜硅谷 Reality", Network: "tcp", FirstByteMs: 168, DownloadBytes: 1000})
+	a := nodes[key("硅谷自动", "02｜硅谷 Reality")]
+	medBefore := median(a.firstByte)
+	// VLESS Reality dead-IP: remote sends 0-byte EOF after 5.1s, upstream
+	// records the wait as firstByteMs with fail=false and no error.
+	Record(Event{Group: "硅谷自动", Node: "02｜硅谷 Reality", Network: "tcp", FirstByteMs: 5165, DownloadBytes: 0, DurationMs: 5165})
+	if median(a.firstByte) != medBefore {
+		t.Fatalf("0-byte download polluted firstByte median: %v -> %v", medBefore, median(a.firstByte))
+	}
+	if len(a.firstByte) != 1 {
+		t.Fatalf("0-byte download must not add firstByte sample, got %d samples", len(a.firstByte))
+	}
+}
