@@ -367,7 +367,7 @@ func TestRemoteTargetErrorNeutralInCooldown(t *testing.T) {
 		t.Fatal("remote target error must not clear existing cooldown")
 	}
 	if a.failures != failBefore || a.successes != succBefore || a.connections != connBefore {
-		t.Fatalf("remote target error must be neutral: failures %d->%d successes %d->%d connections %d->%d", failBefore, a.failures, succBefore, a.successes, connBefore, a.connections)
+		t.Fatalf("remote target error must be neutral: failures %v->%v successes %d->%d connections %v->%v", failBefore, a.failures, succBefore, a.successes, connBefore, a.connections)
 	}
 	if median(a.firstByte) != medBefore {
 		t.Fatalf("remote target timeout polluted firstByte median: %v -> %v", medBefore, median(a.firstByte))
@@ -451,4 +451,69 @@ func TestPersistRoundTripAndExpiry(t *testing.T) {
 	Reset()
 	resetPersistForTest()
 	loadState() // missing file: no panic
+}
+
+func TestFailureDecayAndCaps(t *testing.T) {
+	Reset()
+	Configure(true, false, true, 8, 0)
+	now := time.Now()
+	// 100 connections, 50 failures 12h ago
+	a := &nodeAgg{group: "G", node: "HK", connections: 100, failures: 50, lastSeen: now.Add(-12 * time.Hour), lastDecay: now.Add(-12 * time.Hour)}
+	nodes[key("G", "HK")] = a
+	a.decayLocked(now)
+	// failures: 50 * 0.5^2 = 12.5 ; connections: 100 * 0.5^0.5 ~= 70.7
+	if a.failures < 12 || a.failures > 13 {
+		t.Fatalf("failures decay wrong: %v", a.failures)
+	}
+	if a.connections < 70 || a.connections > 71.5 {
+		t.Fatalf("connections decay wrong: %v", a.connections)
+	}
+	if a.failures/a.connections >= 0.5 {
+		t.Fatal("failure rate must fall for idle node")
+	}
+	// new failure counts full weight, cooldown semantics intact
+	Record(Event{Time: now, Group: "G", Node: "HK", Failed: true, Error: "i/o timeout"})
+	if a.failures < 13.4 || a.failures > 13.6 {
+		t.Fatalf("new failure must add full 1: %v", a.failures)
+	}
+	if !InCooldown("G", "HK") {
+		t.Fatal("hard cooldown must remain")
+	}
+	// sites cap: 600 entries -> prune to 500 oldest evicted
+	Reset()
+	for i := 0; i < 600; i++ {
+		sites[siteMapKey("G", "host:h"+itoa(i)+".com")] = siteMem{node: "N", score: 1, at: now.Add(time.Duration(i) * time.Second)}
+	}
+	pruneSitesLocked(now.Add(600 * time.Second))
+	if len(sites) != 500 {
+		t.Fatalf("sites=%d want 500", len(sites))
+	}
+	if _, ok := sites[siteMapKey("G", "host:h0.com")]; ok {
+		t.Fatal("oldest site must be evicted")
+	}
+	if _, ok := sites[siteMapKey("G", "host:h599.com")]; !ok {
+		t.Fatal("newest site must be kept")
+	}
+	// nodes sample cap on prune
+	b := &nodeAgg{group: "G", node: "S", lastSeen: now}
+	for i := 0; i < 200; i++ {
+		b.firstByte = append(b.firstByte, float64(i))
+	}
+	nodes[key("G", "S")] = b
+	pruneNodesLocked(now)
+	if len(b.firstByte) != sampleCap {
+		t.Fatalf("samples=%d want %d", len(b.firstByte), sampleCap)
+	}
+}
+
+func itoa(i int) string {
+	if i == 0 {
+		return "0"
+	}
+	s := ""
+	for i > 0 {
+		s = string(rune('0'+i%10)) + s
+		i /= 10
+	}
+	return s
 }

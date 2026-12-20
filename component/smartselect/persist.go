@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,19 +20,20 @@ import (
 // flushed at most every 5 minutes via tmp+rename to spare flash.
 
 const (
-	stateFileName   = "smartselect_state.json"
-	nodeMaxAge      = 24 * time.Hour
-	siteMaxAge      = 6 * time.Hour
-	flushInterval   = 5 * time.Minute
-	stateVersion    = 1
+	persistSampleCap = 32 // firstByte samples persisted per node
+	stateFileName    = "smartselect_state.json"
+	nodeMaxAge       = 24 * time.Hour
+	siteMaxAge       = 6 * time.Hour
+	flushInterval    = 5 * time.Minute
+	stateVersion     = 1
 )
 
 var (
-	persistOn     atomic.Bool
-	dirty         atomic.Bool
-	loadOnce      sync.Once
-	flusherOnce   sync.Once
-	pathOverride  atomic.Value // string; tests inject t.TempDir() path
+	persistOn    atomic.Bool
+	dirty        atomic.Bool
+	loadOnce     sync.Once
+	flusherOnce  sync.Once
+	pathOverride atomic.Value // string; tests inject t.TempDir() path
 )
 
 func init() { persistOn.Store(true) }
@@ -56,6 +58,8 @@ type persistedNode struct {
 	PeakDownMbps  float64   `json:"peakDownMbps,omitempty"`
 	PeakAt        time.Time `json:"peakAt,omitempty"`
 	Successes     int64     `json:"successes,omitempty"`
+	Connections   float64   `json:"connections,omitempty"`
+	Failures      float64   `json:"failures,omitempty"`
 	LastSeen      time.Time `json:"lastSeen"`
 	CooldownUntil time.Time `json:"cooldownUntil,omitempty"`
 	ConsecFails   int64     `json:"consecFails,omitempty"`
@@ -129,12 +133,19 @@ func loadState() {
 		if _, exists := nodes[k]; exists {
 			continue // never overwrite live state
 		}
+		fb := pn.FirstByte
+		if len(fb) > persistSampleCap {
+			fb = fb[len(fb)-persistSampleCap:]
+		}
 		a := &nodeAgg{
 			group: pn.Group, node: pn.Node,
-			firstByte:    append([]float64(nil), pn.FirstByte...),
+			firstByte:    append([]float64(nil), fb...),
 			peakDownMbps: pn.PeakDownMbps, peakAt: pn.PeakAt,
 			successes: pn.Successes, lastSeen: pn.LastSeen,
+			connections: pn.Connections, failures: pn.Failures,
+			lastDecay: pn.LastSeen,
 		}
+		a.decayLocked(now) // idle time since lastSeen decays stale counters
 		if now.Before(pn.CooldownUntil) {
 			a.cooldownUntil = pn.CooldownUntil
 			a.consecFails = pn.ConsecFails
@@ -147,9 +158,39 @@ func loadState() {
 			continue
 		}
 		mk := siteMapKey(ps.Group, ps.Key)
-		if _, exists := sites[mk]; !exists && len(sites) < siteCap {
+		if _, exists := sites[mk]; !exists {
 			sites[mk] = siteMem{node: ps.Node, score: ps.Score, at: ps.At}
 		}
+	}
+	pruneSitesLocked(now)
+	pruneNodesLocked(now)
+}
+
+// pruneNodesLocked evicts least-recently-seen aggregates beyond nodeCap
+// and caps in-memory samples. Caller holds mu.
+func pruneNodesLocked(now time.Time) {
+	for _, a := range nodes {
+		if len(a.firstByte) > sampleCap {
+			a.firstByte = a.firstByte[len(a.firstByte)-sampleCap:]
+		}
+		if len(a.throughput) > sampleCap {
+			a.throughput = a.throughput[len(a.throughput)-sampleCap:]
+		}
+	}
+	if len(nodes) <= nodeCap {
+		return
+	}
+	type kv struct {
+		k string
+		t time.Time
+	}
+	all := make([]kv, 0, len(nodes))
+	for k, a := range nodes {
+		all = append(all, kv{k, a.lastSeen})
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].t.Before(all[j].t) })
+	for _, e := range all[:len(all)-nodeCap] {
+		delete(nodes, e.k)
 	}
 }
 
@@ -163,15 +204,23 @@ func Flush() error {
 	now := time.Now()
 	st := persistedState{Version: stateVersion}
 	mu.Lock()
+	pruneSitesLocked(now)
+	pruneNodesLocked(now)
 	for _, a := range nodes {
 		if a.lastSeen.IsZero() || now.Sub(a.lastSeen) > nodeMaxAge {
 			continue
 		}
+		a.decayLocked(now)
+		fb := a.firstByte
+		if len(fb) > persistSampleCap {
+			fb = fb[len(fb)-persistSampleCap:]
+		}
 		pn := persistedNode{
 			Group: a.group, Node: a.node,
-			FirstByte:    append([]float64(nil), a.firstByte...),
+			FirstByte:    append([]float64(nil), fb...),
 			PeakDownMbps: a.peakDownMbps, PeakAt: a.peakAt,
 			Successes: a.successes, LastSeen: a.lastSeen,
+			Connections: a.connections, Failures: a.failures,
 		}
 		if now.Before(a.cooldownUntil) {
 			pn.CooldownUntil = a.cooldownUntil

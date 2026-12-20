@@ -35,6 +35,7 @@ Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支�
 ### 6. 状态持久化（i 版）
 - 节点聚合（首字节样本/峰值/成功数/未过期冷却）与三级站点记忆落盘 `smartselect_state.json`（`constant.Path.Resolve`，路由器即 `/etc/openclash/smartselect_state.json`），重启不再冷启动重积累；不存原始事件 ring 与 kicks，文件几十 KB 级。
 - 首次 `Configure()` 且 enabled 时 `sync.Once` 加载一次，丢弃 >24h 未活跃节点、>6h 站点记忆与已过期冷却；文件缺失/损坏静默忽略不影响启动。
+- 失败/连接计数时间衰减（j 版）：failures 半衰期 6h、connections 半衰期 24h（失败忘得更快，闲置节点失败率真降；等比衰减保比例无用），加载时按 lastSeen 距今先衰减；硬冷却/consecFails 不衰减。sites 上限 500 条 LRU 淘汰、nodes 上限 256、持久化样本每节点 32，落盘与加载都执行上限。
 - `Record()`/`NoteFailure()` 变更置 dirty，后台每 5 分钟原子落盘（`.tmp`+rename）护闪存；`Flush()` 供测试/优雅退出，`SetPersistEnabled/SetPersistPath` 为开关/路径注入。
 
 ## 部署（OpenWrt + OpenClash）
@@ -52,6 +53,11 @@ Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支�
 5. 选节点问题不许以「关 Smart 覆写」代替修内核。
 
 ## 更新日志
+
+### alpha-smartselect-20261220j（2026-12-20，失败衰减 + 状态封顶）
+- 问题 1：失败计数不衰减，香港自动中午 13:01 旧失败（02 SaaS备 47.7%）晚高峰仍挂着，持久化后跨重启旧账永不消。改法：connections/failures 改衰减计数，failures 半衰期 6h、connections 半衰期 24h（失败忘得更快，闲置节点失败率才真降；新事件先衰减旧账再全额计数），Record/NoteFailure/Metrics/落盘时应用，加载 state 时按 lastSeen 距今先衰减；connections/failures 随 state 持久化。硬冷却与 consecFails 语义不变、不衰减。
+- 问题 2：状态文件 133.5KB，sites 788 条占 108.1KB（81%）。改法：siteCap 4096→500，超限按 lastSeen LRU 淘汰最旧 + 超期（>6h）清理，Record/落盘/加载都执行；nodes 上限 256 LRU，内存样本封顶 64、持久化样本每节点封顶 32。
+- 验证：新增单测 `TestFailureDecayAndCaps`（12h 前 100 连接 50 失败衰减为 failures≈12.5、connections≈70.7、失败率下降，新失败全额 +1 且硬冷却仍在；sites 600→500 淘汰最旧保留最新；样本封顶）；`go test ./component/smartselect/...` 全过，vet 两包通过。部署：j 版装 `core/clash_meta` 重启（机上无旧备份，回滚靠仓库重编），`/version`=`alpha-smartselect-20261220j`，chatgpt 200、gstatic 204，metrics 正常 kick 关；state 文件一次落盘后 131.5KB→87.1KB（sites 封顶 500 生效）。
 
 ### alpha-smartselect-20261220i（2026-12-20，状态持久化）
 - 问题：重启 OpenClash/软路由后 smartselect 聚合清零，冷启动重新积累样本与站点记忆，期间选节点只能靠探针。

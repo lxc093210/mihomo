@@ -111,16 +111,24 @@ type KickAudit struct {
 }
 
 const (
-	ringSize   = 1024
-	sampleCap  = 64 // per-node first-byte / throughput samples kept
-	siteCap    = 4096
-	cooldownOn = 5 * time.Minute // base dial-failure cooldown, escalates x2 per consecutive failure, cap 30m
+	ringSize  = 1024
+	sampleCap = 64  // per-node first-byte / throughput samples kept
+	siteCap   = 500 // site-memory entries kept (LRU by lastSeen)
+	nodeCap   = 256 // node aggregates kept (LRU by lastSeen)
+	// Decayed counters: failures forget faster than connections so an idle
+	// node's stale failure rate actually falls (equal decay preserves the
+	// ratio). Half-lives: failures 6h, connections 24h. Hard cooldown and
+	// consecFails are NOT decayed.
+	failureHalfLife    = 6 * time.Hour
+	connectionHalfLife = 24 * time.Hour
+	cooldownOn         = 5 * time.Minute // base dial-failure cooldown, escalates x2, cap 30m
 )
 
 type nodeAgg struct {
 	group, node   string
-	connections   int64
-	failures      int64
+	connections   float64 // decayed counter (half-life 24h)
+	failures      float64 // decayed counter (half-life 6h)
+	lastDecay     time.Time
 	stalls        int64
 	firstByte     []float64 // ms samples
 	throughput    []float64 // Mbps samples (avg over conn)
@@ -161,6 +169,54 @@ func cooldownFor(consec int64) time.Duration {
 		d = 30 * time.Minute
 	}
 	return d
+}
+
+// decayLocked applies half-life decay to failures/connections up to now.
+// Caller holds mu. Decay runs before incrementing, so a new event after a
+// long idle gap counts at full weight while old counts fade.
+func (a *nodeAgg) decayLocked(now time.Time) {
+	if a.lastDecay.IsZero() {
+		a.lastDecay = now
+		return
+	}
+	dt := now.Sub(a.lastDecay)
+	if dt <= 0 {
+		return
+	}
+	a.failures *= math.Pow(0.5, float64(dt)/float64(failureHalfLife))
+	a.connections *= math.Pow(0.5, float64(dt)/float64(connectionHalfLife))
+	if a.failures < 0.01 {
+		a.failures = 0
+	}
+	if a.connections < a.failures {
+		a.connections = a.failures
+	}
+	a.lastDecay = now
+}
+
+// pruneSitesLocked drops expired site memory and evicts oldest (LRU by
+// lastSeen) beyond siteCap. Caller holds mu.
+func pruneSitesLocked(now time.Time) {
+	for mk, s := range sites {
+		if now.Sub(s.at) > siteMaxAge {
+			delete(sites, mk)
+		}
+	}
+	if len(sites) <= siteCap {
+		return
+	}
+	type kv struct {
+		k  string
+		at time.Time
+	}
+	all := make([]kv, 0, len(sites))
+	for k, s := range sites {
+		all = append(all, kv{k, s.at})
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].at.Before(all[j].at) })
+	for _, e := range all[:len(all)-siteCap] {
+		delete(sites, e.k)
+	}
 }
 
 // IsRemoteTargetError reports whether err was reported back by the remote
@@ -216,6 +272,7 @@ func NoteFailure(group, node string) {
 		a = &nodeAgg{group: group, node: node}
 		nodes[k] = a
 	}
+	a.decayLocked(now)
 	a.consecFails++
 	a.lastFailNote = now
 	a.cooldownUntil = now.Add(cooldownFor(a.consecFails))
@@ -373,6 +430,7 @@ func Record(e Event) {
 		a = &nodeAgg{group: e.Group, node: e.Node}
 		nodes[k] = a
 	}
+	a.decayLocked(e.Time)
 	a.connections++
 	a.lastSeen = e.Time
 	if e.Failed && !remoteTarget {
@@ -424,9 +482,7 @@ func Record(e Event) {
 		for _, sk := range SiteKeys(e.Host, e.ASN) {
 			mk := siteMapKey(e.Group, sk)
 			if old, ok := sites[mk]; !ok || score >= old.score || e.Time.Sub(old.at) > time.Hour {
-				if len(sites) < siteCap || ok {
-					sites[mk] = siteMem{node: e.Node, score: score, at: e.Time}
-				}
+				sites[mk] = siteMem{node: e.Node, score: score, at: e.Time}
 			}
 		}
 	}
@@ -439,6 +495,9 @@ func Record(e Event) {
 				delete(sites, mk)
 			}
 		}
+	}
+	if len(sites) > siteCap {
+		pruneSitesLocked(e.Time)
 	}
 	markDirty()
 }
@@ -639,13 +698,14 @@ func Metrics() map[string]any {
 	now := time.Now()
 	out := make([]NodeMetrics, 0, len(nodes))
 	for _, a := range nodes {
+		a.decayLocked(now)
 		fr := 0.0
 		if a.connections > 0 {
-			fr = float64(a.failures) / float64(a.connections)
+			fr = a.failures / a.connections
 		}
 		out = append(out, NodeMetrics{
-			Group: a.group, Node: a.node, Connections: a.connections,
-			Failures: a.failures, FailureRate: fr, Stalls: a.stalls,
+			Group: a.group, Node: a.node, Connections: int64(math.Round(a.connections)),
+			Failures: int64(math.Round(a.failures)), FailureRate: fr, Stalls: a.stalls,
 			FirstByteMedMs: median(a.firstByte), JitterMs: jitterMs(a.firstByte),
 			ThroughputMedMbps: median(a.throughput), PeakDownMbps: a.peakDownMbps,
 			InCooldown: now.Before(a.cooldownUntil), LastSeen: a.lastSeen,
