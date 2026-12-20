@@ -48,6 +48,11 @@ Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支�
 
 ## 更新日志
 
+### alpha-smartselect-20261220g（2026-12-20，remote error 中性化补漏）
+- 问题：f 版 `Record()` 的 `else if !e.Stalled` 漏了 `&& !remoteTarget`，远端目标错误仍误走 `successes++` 并清零已有 `cooldownUntil`，且把目标超时首字节（如 5144ms）写进 `firstByte` 中位数样本拖歪冷节点权重。线上证据：硅谷 Reality/Reality备 各一条首字节 5144/5147ms、dl=0 的 remote error 记录进了统计。
+- 改法：仅 `component/smartselect/smartselect.go`——`Record()` 将事件写入 ring 之后若 `remoteTarget` 直接 return，绝对中性：保留事件审计，不增 connections/failures/successes、不清冷却、不写 firstByte/throughput/sites。第 2 条（remote error 同连接重试）与第 3 条（三毛 pin）核对后不改。
+- 验证：新增单测 `TestRemoteTargetErrorNeutralInCooldown`（冷却中节点收到 Failed+FirstByteMs=5144 remote error 后 InCooldown 仍 true、Failures/Successes/Connections/FirstByteMedMs 不变、Events() 可审计）；`go test ./component/smartselect/...` 全过，vet 两包通过。部署：备份 f 版 `clash_meta.bak-smartselect-f`，g 版装 `core/clash_meta` 重启，`/version`=`alpha-smartselect-20261220g`，metrics 正常 kick 关，chatgpt 200、gstatic 204。
+
 ### alpha-smartselect-20261220f（2026-12-20，远端目标死 IP 误判节点故障修复）
 - 问题：远端代理回报的目标站错误 `remote error:` 被误判为代理节点故障，连坐硬冷却。线上证据：03:17:41 硅谷自动 01｜硅谷 HY2 访问 174.132.167.252:443 报 `remote error: open connection to ... i/o timeout` 被踢进 5 分钟硬冷却，21 秒后 00｜硅谷 抗抖FEC 访问同一目标报完全相同错误，证明节点正常、目标不可达。
 - 改法：`component/smartselect/smartselect.go` 新增 `IsRemoteTargetError`/`NoteDialError` 分类——`remote error:` 及远端回报的 rejected/host unreachable/no route to host/connection refused 属目标站问题，同步路径（`smart.go` 两处拨号失败钩子改传 err）不进硬冷却，`Record()` 不累计节点故障率、不删站点 pin、也不算成功（不清除已有冷却）；同连接重试保留（防该节点出口被目标单独拉黑）。代理入口自身拨号失败（`connect error: dial tcp <vps>:... i/o timeout`、TLS 握手失败）保持 5 分钟硬冷却+全路径排除+删 pin 不变。

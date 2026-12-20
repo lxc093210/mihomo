@@ -349,3 +349,36 @@ func TestRemoteTargetErrorNotNodeFailure(t *testing.T) {
 		t.Fatal("recorded entry failure must cool down")
 	}
 }
+
+func TestRemoteTargetErrorNeutralInCooldown(t *testing.T) {
+	Reset()
+	Configure(true, false, true, 8, 0)
+	// healthy sample then entry failure -> node in cooldown
+	Record(Event{Group: "硅谷自动", Node: "02｜硅谷 Reality", Network: "tcp", FirstByteMs: 168, DownloadBytes: 1000})
+	Record(Event{Group: "硅谷自动", Node: "02｜硅谷 Reality", Failed: true, Error: "connect error: dial tcp 104.233.234.71:8443: i/o timeout"})
+	if !InCooldown("硅谷自动", "02｜硅谷 Reality") {
+		t.Fatal("precondition: node must be in cooldown")
+	}
+	a := nodes[key("硅谷自动", "02｜硅谷 Reality")]
+	failBefore, succBefore, connBefore := a.failures, a.successes, a.connections
+	medBefore := median(a.firstByte)
+	Record(Event{Group: "硅谷自动", Node: "02｜硅谷 Reality", Network: "tcp", Failed: true, FirstByteMs: 5144, Error: "remote error: open connection to 185.45.5.35:443 using outbound/direct[direct]: dial tcp 185.45.5.35:443: i/o timeout"})
+	if !InCooldown("硅谷自动", "02｜硅谷 Reality") {
+		t.Fatal("remote target error must not clear existing cooldown")
+	}
+	if a.failures != failBefore || a.successes != succBefore || a.connections != connBefore {
+		t.Fatalf("remote target error must be neutral: failures %d->%d successes %d->%d connections %d->%d", failBefore, a.failures, succBefore, a.successes, connBefore, a.connections)
+	}
+	if median(a.firstByte) != medBefore {
+		t.Fatalf("remote target timeout polluted firstByte median: %v -> %v", medBefore, median(a.firstByte))
+	}
+	found := false
+	for _, e := range Events(0) {
+		if e.FirstByteMs == 5144 && e.Failed {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("remote target event must remain auditable in Events()")
+	}
+}

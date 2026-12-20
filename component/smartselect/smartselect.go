@@ -356,6 +356,12 @@ func Record(e Event) {
 		ring = append(ring[:0], ring[1:]...)
 	}
 	ring = append(ring, e)
+	if remoteTarget {
+		// Absolutely neutral: keep the audit event only. Do not count a
+		// connection/failure/success, clear an existing cooldown, or feed
+		// firstByte/throughput/site samples with the target's timeout.
+		return
+	}
 
 	k := key(e.Group, e.Node)
 	a := nodes[k]
