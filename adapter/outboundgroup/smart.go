@@ -99,6 +99,11 @@ type SmartOption struct {
 	SmartSelectDisable bool  `group:"smartselect-disable,omitempty"`
 	SmartSelectKick    bool  `group:"smartselect-kick,omitempty"`
 	SmartSelectStall   int64 `group:"smartselect-stall-seconds,omitempty"`
+	// preferred-set in-connection retry (Surge-style); default on,
+	// smartselect-retry: false turns it off
+	SmartSelectRetry *bool `group:"smartselect-retry,omitempty"`
+	// ms added per 1% packet loss; default 12.8, Surge uses ~50
+	SmartSelectLossPenaltyMs float64 `group:"smartselect-loss-penalty-ms,omitempty"`
 }
 
 type Smart struct {
@@ -233,7 +238,11 @@ func NewSmart(option GroupCommonOption, smartOption SmartOption, emptyFallback C
 		s.applyPolicyPriority(smartOption.PolicyPriority)
 	}
 
-	smartselect.Configure(!smartOption.SmartSelectDisable, smartOption.SmartSelectKick, smartOption.SmartSelectStall)
+	retry := true
+	if smartOption.SmartSelectRetry != nil {
+		retry = *smartOption.SmartSelectRetry
+	}
+	smartselect.Configure(!smartOption.SmartSelectDisable, smartOption.SmartSelectKick, retry, smartOption.SmartSelectStall, smartOption.SmartSelectLossPenaltyMs)
 	s.InitSmart()
 
 	return s, nil
@@ -263,7 +272,17 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 
 	tryDial := func(proxies []C.Proxy, pinned bool, keepPin bool) (C.Conn, error) {
 		var finalErr error
-		for i := 0; i < maxRetries; i++ {
+		attempts := maxRetries
+		if smartselect.RetryEnabled() {
+			// preferred set (top 3) + at most 2 in-connection retries:
+			// sequential batches 0..2 cover the preferred set; the
+			// parallel tail batches stay as last resort only when the
+			// candidate list is longer than the preferred set.
+			if len(proxies) <= 3 {
+				attempts = len(proxies)
+			}
+		}
+		for i := 0; i < attempts; i++ {
 			batch, timeout := getBatch(proxies, i, pinned)
 			if len(batch) == 0 {
 				break
@@ -278,8 +297,17 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 				if tunnel.ShouldStopRetry(err) {
 					return nil, err
 				}
+				if i > 0 {
+					smartselect.NoteRetry(false)
+				}
+				// failed node is already in synchronous cooldown and its
+				// pin is dropped below; next batch = next preferred node
+				s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
 				finalErr = err
 			} else {
+				if i > 0 {
+					smartselect.NoteRetry(true)
+				}
 				if !keepPin {
 					s.adoptUnwrapWinner(metadata, p)
 				}
@@ -309,6 +337,9 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 	if limit > maxSelected {
 		limit = maxSelected
 	}
+	if smartselect.RetryEnabled() && limit > 2 {
+		limit = 2
+	}
 
 	singleProxyRetry := (len(proxies) == 1)
 
@@ -331,12 +362,19 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 				if tunnel.ShouldStopRetry(err) {
 					return nil, err
 				}
+				if i > 0 {
+					smartselect.NoteRetry(false)
+				}
 				finalErr = err
 				smartselect.NoteFailure(s.Name(), proxy.Name())
+				s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
 				go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err)
 				continue
 			}
 
+			if i > 0 {
+				smartselect.NoteRetry(true)
+			}
 			if !keepPin {
 				s.adoptUnwrapWinner(metadata, proxy)
 			}
@@ -767,9 +805,15 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 		}
 		selected = append(selected, proxy)
 	}
-	// a pinned candidate list is used as is, it is not padded from the rest
+	// a pinned candidate list is used as is, it is not padded from the rest.
+	// Exception: with smartselect-retry on, pad it to the preferred set
+	// (top 3) so a dead pinned node retries the next preferred node inside
+	// the same connection instead of failing the user-visible dial.
 	if weights == nil && len(selected) > 0 {
-		return selected, softSkipped
+		if !smartselect.RetryEnabled() || len(selected) >= 3 {
+			return selected, softSkipped
+		}
+		minCount = 3
 	}
 
 	if len(selected) >= len(all) {
@@ -1635,7 +1679,7 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	// smartselect telemetry first, so a failure's cooldown is already in
 	// effect when the weight below is computed for this same event.
 	smartselect.Record(smartselect.Event{
-		Group: s.Name(), Node: proxyName, Host: metadata.Host,
+		Group: s.Name(), Node: proxyName, Host: metadata.Host, ASN: asnOf(metadata),
 		Network: metadata.NetWork.String(), ConnectMs: connectTime,
 		FirstByteMs: latency, UploadBytes: uploadTotal, DownloadBytes: downloadTotal,
 		PeakDownMbps: float64(maxDownloadRate) * 8 / 1e6,
@@ -1643,7 +1687,7 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 		Failed: err != nil, Error: errString(err),
 	})
 	calculatedWeight = smartselect.AdjustWeight(smartselect.ScoreInput{
-		Group: s.Name(), Node: proxyName, Host: metadata.Host,
+		Group: s.Name(), Node: proxyName, Host: metadata.Host, ASN: asnOf(metadata),
 		BaseWeight: calculatedWeight, ConnectMs: connectTime,
 		LatencyMs: latency, LossRate: emaLossRate, Failed: err != nil,
 	})
@@ -1722,6 +1766,19 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	// so a console level above debug does not mean the line is unwanted
 	s.logConnectionStats(err, statsSnapshot, metadata, calculatedWeight/priorityFactor, priorityFactor, addressDisplay, proxyName,
 		connectTime, latency, uploadTotalMB, downloadTotalMB, maxUploadRateKB, maxDownloadRateKB, connectionDuration, ModelPredicted, lossRate, cumulLossRate)
+}
+
+// asnOf extracts the destination ASN number when it was looked up
+// (prefer-asn on); empty otherwise, site memory then uses domain suffix.
+func asnOf(metadata *C.Metadata) string {
+	asn := metadata.DstIPASN
+	if asn == "" || asn == "unknown" {
+		return ""
+	}
+	if idx := strings.IndexByte(asn, ' '); idx >= 0 {
+		return asn[:idx]
+	}
+	return asn
 }
 
 func errString(err error) string {

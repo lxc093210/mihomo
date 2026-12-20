@@ -10,6 +10,7 @@ package smartselect
 import (
 	"math"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,28 +19,56 @@ import (
 // ---- global switches (set from Smart group options) ----
 
 var (
-	enabled     atomic.Bool // scoring adjustment + telemetry; default on
-	kickEnabled atomic.Bool // stall kick; default off
-	stallSecs   atomic.Int64
+	enabled       atomic.Bool // scoring adjustment + telemetry; default on
+	kickEnabled   atomic.Bool // stall kick; default off
+	retryEnabled  atomic.Bool // preferred-set in-connection retry; default on
+	stallSecs     atomic.Int64
+	lossPenaltyMs atomic.Uint64 // float64 bits; ms added per 1% loss
+	retries       atomic.Int64
+	retrySuccess  atomic.Int64
 )
+
+const DefaultLossPenaltyMs = 12.8 // per 1% loss; Surge uses ~50, configurable
 
 func init() {
 	enabled.Store(true)
+	retryEnabled.Store(true)
 	stallSecs.Store(8)
+	lossPenaltyMs.Store(math.Float64bits(DefaultLossPenaltyMs))
 }
 
 // Configure applies group options. Any smart group may set them; last wins,
 // which matches single-config home use. enabled=false restores stock behaviour.
-func Configure(on, kick bool, stallSeconds int64) {
+// lossPenalty<=0 keeps the current/default value (never silently changes it).
+func Configure(on, kick, retry bool, stallSeconds int64, lossPenalty float64) {
 	enabled.Store(on)
 	kickEnabled.Store(kick)
+	retryEnabled.Store(retry)
 	if stallSeconds > 0 {
 		stallSecs.Store(stallSeconds)
 	}
+	if lossPenalty > 0 {
+		lossPenaltyMs.Store(math.Float64bits(lossPenalty))
+	}
 }
 
-func Enabled() bool     { return enabled.Load() }
-func KickEnabled() bool { return kickEnabled.Load() }
+func Enabled() bool      { return enabled.Load() }
+func KickEnabled() bool  { return kickEnabled.Load() }
+func RetryEnabled() bool { return enabled.Load() && retryEnabled.Load() }
+func LossPenaltyMs() float64 {
+	if v := math.Float64frombits(lossPenaltyMs.Load()); v > 0 {
+		return v
+	}
+	return DefaultLossPenaltyMs
+}
+
+// NoteRetry counts one in-connection retry to the next preferred node.
+func NoteRetry(success bool) {
+	retries.Add(1)
+	if success {
+		retrySuccess.Add(1)
+	}
+}
 func StallSeconds() int64 {
 	if v := stallSecs.Load(); v > 0 {
 		return v
@@ -55,6 +84,7 @@ type Event struct {
 	Node          string    `json:"node"`
 	Host          string    `json:"host"`
 	Network       string    `json:"network"`
+	ASN           string    `json:"asn,omitempty"`
 	ConnectMs     int64     `json:"connectMs"`
 	FirstByteMs   int64     `json:"firstByteMs"`
 	UploadBytes   int64     `json:"uploadBytes"`
@@ -228,15 +258,57 @@ func Record(e Event) {
 			a.peakAt = e.Time
 		}
 	}
-	// site memory: remember the node that served this host well
+	// site memory: exact host, domain suffix and ASN (when known) all
+	// remember the node that served them well (Surge-style site memory).
 	if e.Host != "" && !e.Failed && !e.Stalled && e.FirstByteMs > 0 {
 		score := 1000.0 / (1000.0 + float64(e.FirstByteMs))
-		if old, ok := sites[e.Host]; !ok || score >= old.score || e.Time.Sub(old.at) > time.Hour {
-			if len(sites) < siteCap || ok {
-				sites[e.Host] = siteMem{node: e.Node, score: score, at: e.Time}
+		for _, k := range SiteKeys(e.Host, e.ASN) {
+			if old, ok := sites[k]; !ok || score >= old.score || e.Time.Sub(old.at) > time.Hour {
+				if len(sites) < siteCap || ok {
+					sites[k] = siteMem{node: e.Node, score: score, at: e.Time}
+				}
 			}
 		}
 	}
+	// failure drops every site-memory pin pointing at the failed node for
+	// this host/suffix/ASN, so it cannot be re-pinned by stale memory.
+	if e.Failed && e.Host != "" {
+		for _, k := range SiteKeys(e.Host, e.ASN) {
+			if old, ok := sites[k]; ok && old.node == e.Node {
+				delete(sites, k)
+			}
+		}
+	}
+}
+
+// SiteKeys returns memory keys from most to least specific: exact host,
+// domain suffix (last two labels, three for known second-level suffixes),
+// and ASN when known.
+func SiteKeys(host, asn string) []string {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if host == "" && asn == "" {
+		return nil
+	}
+	keys := []string{}
+	if host != "" {
+		keys = append(keys, "host:"+host)
+		parts := strings.Split(host, ".")
+		if len(parts) > 2 {
+			n := 2
+			second := parts[len(parts)-2] + "." + parts[len(parts)-1]
+			switch second {
+			case "co.uk", "org.uk", "com.cn", "net.cn", "org.cn", "com.tw", "com.hk", "co.jp", "com.au", "com.br":
+				n = 3
+			}
+			if len(parts) > n {
+				keys = append(keys, "suffix:"+strings.Join(parts[len(parts)-n:], "."))
+			}
+		}
+	}
+	if asn != "" && asn != "unknown" {
+		keys = append(keys, "asn:"+asn)
+	}
+	return keys
 }
 
 func appendSample(s []float64, v float64) []float64 {
@@ -277,6 +349,7 @@ func jitterMs(s []float64) float64 {
 
 type ScoreInput struct {
 	Group, Node, Host string
+	ASN               string
 	BaseWeight        float64 // stock Smart weight (0 = not enough samples)
 	ConnectMs         int64
 	LatencyMs         int64 // first-byte EMA from Smart stats
@@ -301,7 +374,19 @@ func AdjustWeight(in ScoreInput) float64 {
 		jit = jitterMs(a.firstByte)
 		peak, peakAt, cooldownUntil, stalls = a.peakDownMbps, a.peakAt, a.cooldownUntil, a.stalls
 	}
-	site, hasSite := sites[in.Host]
+	var site siteMem
+	hasSite := false
+	siteScale := 1.0
+	for i, k := range SiteKeys(in.Host, in.ASN) {
+		if v, ok := sites[k]; ok {
+			site, hasSite = v, true
+			siteScale = []float64{1, 0.7, 0.5}[i]
+			if i > 2 {
+				siteScale = 0.5
+			}
+			break
+		}
+	}
 	mu.Unlock()
 
 	lat := float64(in.LatencyMs)
@@ -312,9 +397,10 @@ func AdjustWeight(in ScoreInput) float64 {
 		lat = float64(in.ConnectMs)
 	}
 	// effective delay: latency + jitter penalty (capped 20ms) + loss penalty
-	// (1% loss ~= +12.8ms, i.e. 1280ms at 100%)
+	// (default 1% loss ~= +12.8ms; smartselect-loss-penalty-ms can raise
+	// it to Surge's ~50ms per 1%)
 	jitterPenalty := math.Min(jit, 20)
-	lossPenalty := in.LossRate * 1280
+	lossPenalty := in.LossRate * LossPenaltyMs() * 100
 	eff := lat + jitterPenalty + lossPenalty
 	factor := math.Exp(-eff / 1500.0) // 0..1, same scale family as stock
 
@@ -351,7 +437,7 @@ func AdjustWeight(in ScoreInput) float64 {
 	}
 	// site memory bonus
 	if hasSite && in.Host != "" && site.node == in.Node && now.Sub(site.at) < 6*time.Hour {
-		w += 0.02 * site.score
+		w += 0.02 * site.score * siteScale
 	}
 	if in.Failed {
 		w *= 0.1
@@ -411,6 +497,8 @@ func Metrics() map[string]any {
 	})
 	return map[string]any{
 		"enabled": enabled.Load(), "kickEnabled": kickEnabled.Load(),
+		"retryEnabled": RetryEnabled(), "retries": retries.Load(),
+		"retrySuccess": retrySuccess.Load(), "lossPenaltyMs": LossPenaltyMs(),
 		"stallSeconds": StallSeconds(), "totalEvents": events,
 		"nodes": out, "kicks": append([]KickAudit(nil), kicks...),
 	}
@@ -452,4 +540,6 @@ func Reset() {
 	ring, kicks = ring[:0], kicks[:0]
 	nodes, sites = map[string]*nodeAgg{}, map[string]siteMem{}
 	events = 0
+	retries.Store(0)
+	retrySuccess.Store(0)
 }

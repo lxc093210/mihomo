@@ -11,9 +11,9 @@ Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支�
 - 性能开销小，连接结束时记录，不阻塞拨号路径。
 
 ### 2. 智选评分进 smart 组权重
-- 抖动惩罚封顶 20ms；丢包约 1% ≈ +12.8ms。
+- 抖动惩罚封顶 20ms；丢包惩罚默认 1% ≈ +12.8ms，可配 `smartselect-loss-penalty-ms`（Surge 约 50，默认不改）。
 - 冷却期禁止带宽加分抵扣；被动带宽加分收窄并带时间衰减。
-- 站点记忆：同域名上次好用节点加分，慢传输同站自比免责。
+- 站点记忆：精确域名、域名后缀、ASN（prefer-asn 开时）三级记忆好用节点并加分（权重 1/0.7/0.5），慢传输同站自比免责；节点失败时三级 pin 一并删除。
 - 不依赖 LightGBM（`uselightgbm: false`），评分可解释、可审计。
 - 一键回滚：配置 `smartselect-disable: true` 回到上游原行为。
 
@@ -23,7 +23,12 @@ Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支�
 - 失败记录在权重计算之前，失败立即删站点 pin，避免反复撞同一死入口。
 - 冷启动排序：冷却垫底、有成功记录优先、无探针数据垫底。
 
-### 4. 停滞踢断（默认关）
+### 4. 优选集 + 同连接失败重试（c 版，Surge 机制）
+- smart 组维护优选集（候选前 3）；pin 列表不足 3 时补位到优选集，首选节点拨号失败时在**同一次连接内**立刻换下一个优选节点重试（最多 2 次），用户无感；失败节点照常同步进冷却、删 pin。
+- 防风暴：TCP 只在优选集内顺序重试，候选多于 3 时并行尾批仍是最后手段；UDP 只重试 1 次（共 2 个节点），避免重复 NAT 映射。
+- 开关 `smartselect-retry` 默认开，`smartselect-retry: false` 关；metrics 新增 `retries`/`retrySuccess`/`retryEnabled`/`lossPenaltyMs` 计数。
+
+### 5. 停滞踢断（默认关）
 - 配置 `smartselect-kick: true` 开启；停滞窗口可配（默认 8 秒）。
 - 内核内关闭停滞连接触发客户端重连到更优节点；每次踢断写审计（metrics 的 kicks 数组 + 日志）。
 
@@ -43,7 +48,14 @@ Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支�
 
 ## 更新日志
 
-### alpha-smartselect-20261220b（2026-12-20 03:11，路由器现行版）
+### alpha-smartselect-20261220c（2026-12-20，Surge 机制补齐）
+- 优选集+同连接失败重试：pin 列表补位到前 3 优选集，首选拨号失败同连接内换下一个重试（最多 2 次，UDP 只重试 1 次防重复 NAT 映射），开关 `smartselect-retry` 默认开。
+- 丢包惩罚可配：`smartselect-loss-penalty-ms`，默认仍 12.8ms/1%（不擅自改），可调到 Surge 的 50。
+- 站点记忆细化：域名后缀 + ASN 三级记忆，失败三级 pin 全删。
+- pin 漏删根因（07:29 一条 8443 timeout 漏网）：pin 候选列表只有 1 个节点且不补位，拨号失败后同连接无节点可重试、用户直接吃超时，删 pin 只惠及下一次连接；c 版补位优选集 + 失败即删 pin 后同连接重试解决。
+- 验证：单测新增重试计数/丢包可配/后缀+ASN 记忆与失败删 pin 回归；本地死+活 smart 组实测首请求死节点失败后同连接重试活节点 200，5 次全 200，metrics retries=1、retrySuccess=1。
+
+### alpha-smartselect-20261220b（2026-12-20 03:11，已被 c 版取代）
 - 修复 a 版冷启动选中死节点（硅谷 Reality 8443 入口）致 AI 组掉线。
 - 根因：冷启动无统计按配置顺序选、失败惩罚太轻压不住可用线、站点 pin 绕过权重过滤且失败不掉 pin。
 - 改动：拨号失败同步硬冷却（5 分钟起、翻倍至 30 分钟、成功清零）、冷却权重硬地板 0.05 + 全路径排除、失败删 pin、冷启动优先有成功记录者。
