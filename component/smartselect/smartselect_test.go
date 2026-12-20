@@ -399,3 +399,56 @@ func TestZeroDownloadFirstByteNotSampled(t *testing.T) {
 		t.Fatalf("0-byte download must not add firstByte sample, got %d samples", len(a.firstByte))
 	}
 }
+
+func TestPersistRoundTripAndExpiry(t *testing.T) {
+	Reset()
+	resetPersistForTest()
+	SetPersistPath(t.TempDir() + "/smartselect_state.json")
+	defer SetPersistPath("")
+	Configure(true, false, true, 8, 0)
+	now := time.Now()
+	for i := 0; i < 3; i++ {
+		Record(Event{Time: now, Group: "G", Node: "A", Host: "example.com", Network: "tcp",
+			FirstByteMs: 120, UploadBytes: 100, DownloadBytes: 10 << 20,
+			PeakDownMbps: 200, DurationMs: 2000})
+	}
+	NoteFailure("G", "B") // unexpired cooldown must survive
+	// expired entries written directly must be dropped on load
+	Record(Event{Time: now.Add(-25 * time.Hour), Group: "G", Node: "OLD", Host: "old.com",
+		FirstByteMs: 50, DownloadBytes: 1 << 20, DurationMs: 1000})
+	if err := Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	Reset()
+	resetPersistForTest()
+	loadState()
+	if !HasSuccess("G", "A") {
+		t.Fatal("HasSuccess not restored")
+	}
+	var med float64
+	for _, n := range Metrics()["nodes"].([]NodeMetrics) {
+		if n.Node == "A" {
+			med = n.FirstByteMedMs
+		}
+		if n.Node == "OLD" {
+			t.Fatal("expired node restored")
+		}
+	}
+	if med != 120 {
+		t.Fatalf("FirstByteMedMs=%v want 120", med)
+	}
+	if !InCooldown("G", "B") {
+		t.Fatal("unexpired cooldown not restored")
+	}
+	// site memory bonus restored: A beats identical node without memory
+	withMem := AdjustWeight(ScoreInput{Group: "G", Node: "A", Host: "example.com", BaseWeight: 0.8, LatencyMs: 120})
+	without := AdjustWeight(ScoreInput{Group: "G", Node: "C", Host: "example.com", BaseWeight: 0.8, LatencyMs: 120})
+	if withMem <= without {
+		t.Fatalf("site bonus not restored: %.4f <= %.4f", withMem, without)
+	}
+	// corrupt file must be silently ignored
+	SetPersistPath(t.TempDir() + "/bad.json")
+	Reset()
+	resetPersistForTest()
+	loadState() // missing file: no panic
+}

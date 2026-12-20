@@ -50,6 +50,9 @@ func Configure(on, kick, retry bool, stallSeconds int64, lossPenalty float64) {
 	if lossPenalty > 0 {
 		lossPenaltyMs.Store(math.Float64bits(lossPenalty))
 	}
+	if on {
+		maybeLoadAndStart()
+	}
 }
 
 func Enabled() bool      { return enabled.Load() }
@@ -217,6 +220,7 @@ func NoteFailure(group, node string) {
 	a.lastFailNote = now
 	a.cooldownUntil = now.Add(cooldownFor(a.consecFails))
 	a.lastSeen = now
+	markDirty()
 }
 
 // InCooldown reports whether the node recently failed dialing and must not be
@@ -436,6 +440,7 @@ func Record(e Event) {
 			}
 		}
 	}
+	markDirty()
 }
 
 // SiteKeys returns memory keys from most to least specific: exact host,
@@ -687,6 +692,7 @@ func RecordKick(k KickAudit) {
 	if a := nodes[key(k.Group, k.Node)]; a != nil {
 		a.stalls++
 		a.cooldownUntil = k.Time.Add(cooldownOn)
+		markDirty()
 	}
 }
 

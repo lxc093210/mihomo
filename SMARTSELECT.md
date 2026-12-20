@@ -32,6 +32,11 @@ Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支�
 - 配置 `smartselect-kick: true` 开启；停滞窗口可配（默认 8 秒）。
 - 内核内关闭停滞连接触发客户端重连到更优节点；每次踢断写审计（metrics 的 kicks 数组 + 日志）。
 
+### 6. 状态持久化（i 版）
+- 节点聚合（首字节样本/峰值/成功数/未过期冷却）与三级站点记忆落盘 `smartselect_state.json`（`constant.Path.Resolve`，路由器即 `/etc/openclash/smartselect_state.json`），重启不再冷启动重积累；不存原始事件 ring 与 kicks，文件几十 KB 级。
+- 首次 `Configure()` 且 enabled 时 `sync.Once` 加载一次，丢弃 >24h 未活跃节点、>6h 站点记忆与已过期冷却；文件缺失/损坏静默忽略不影响启动。
+- `Record()`/`NoteFailure()` 变更置 dirty，后台每 5 分钟原子落盘（`.tmp`+rename）护闪存；`Flush()` 供测试/优雅退出，`SetPersistEnabled/SetPersistPath` 为开关/路径注入。
+
 ## 部署（OpenWrt + OpenClash）
 - 编译：Go 1.26，`CGO_ENABLED=0 GOAMD64=v1 go build -tags with_gvisor`，linux-amd64。
 - OpenClash 每次重启把 `/etc/openclash/clash` 软链重置回 `core/clash_meta`，魔改内核必须装到 `core/clash_meta` 位置，只切软链无效。
@@ -47,6 +52,11 @@ Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支�
 5. 选节点问题不许以「关 Smart 覆写」代替修内核。
 
 ## 更新日志
+
+### alpha-smartselect-20261220i（2026-12-20，状态持久化）
+- 问题：重启 OpenClash/软路由后 smartselect 聚合清零，冷启动重新积累样本与站点记忆，期间选节点只能靠探针。
+- 改法：仅 `component/smartselect/` 新增 `persist.go` 并在 `Configure/Record/NoteFailure/RecordKick` 挂钩子，不改协议层。状态文件 `constant.Path.Resolve("smartselect_state.json")`；精简 JSON 存 nodes（firstByte 样本/peakDownMbps/peakAt/successes/lastSeen/未过期 cooldownUntil/consecFails）与 sites（6h 内三级记忆），不存 ring/kicks。首次 Configure 且 enabled 时 sync.Once 加载，丢弃 >24h 节点、>6h 站点、已过期冷却，文件缺失/解析失败静默。变更置 dirty，后台 5 分钟原子落盘（.tmp+os.Rename），暴露 Flush() 与开关/路径注入。
+- 验证：新增单测 `TestPersistRoundTripAndExpiry`（t.TempDir()：Record+Flush→Reset→Load 后 HasSuccess/FirstByteMedMs/站点记忆加分/未过期冷却恢复，>24h 节点丢弃，缺失文件静默）；`go test ./component/smartselect/...` 全过，vet 两包通过。部署：备份 h 版 `clash_meta.bak-smartselect-h`，i 版装 `core/clash_meta` 重启，`/version`=`alpha-smartselect-20261220i`，chatgpt 200、gstatic 204；约 5 分钟后 `/etc/openclash/smartselect_state.json` 生成（13.5KB）；再次重启 OpenClash 后 metrics 立即带历史样本（节点 connections=0 但 firstByteMedianMs/peakDownMbps/lastSeen 已恢复，如三毛日本-4 中位 68.5ms、峰值 473Mbps），非空冷启动实锤。
 
 ### alpha-smartselect-20261220h（2026-12-20，0 字节下载首字节样本根治）
 - 问题：g 版验收通过（remote error 已完全中性），但 02/04｜硅谷 Reality 仍有一条 ttfb≈5157ms。原始事件 `dl=0 dur=5165ms ttfb=5165ms fail=false err=""`：VLESS Reality 遇死 IP 远端直接发 0 字节 EOF，上游把等 EOF 的 5.1 秒记成了 firstByteMs，`Record()` 无条件写入首字节样本拖歪冷节点权重。

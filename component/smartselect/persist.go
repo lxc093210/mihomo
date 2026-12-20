@@ -1,0 +1,222 @@
+package smartselect
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/metacubex/mihomo/constant"
+)
+
+// Lightweight state persistence so a restart (OpenClash / router reboot)
+// does not cold-start selection from zero. Only aggregates are stored
+// (node samples/peak/cooldown, site memory), never the raw event ring or
+// kick audit, keeping the file at tens of KB. Writes are dirty-flagged and
+// flushed at most every 5 minutes via tmp+rename to spare flash.
+
+const (
+	stateFileName   = "smartselect_state.json"
+	nodeMaxAge      = 24 * time.Hour
+	siteMaxAge      = 6 * time.Hour
+	flushInterval   = 5 * time.Minute
+	stateVersion    = 1
+)
+
+var (
+	persistOn     atomic.Bool
+	dirty         atomic.Bool
+	loadOnce      sync.Once
+	flusherOnce   sync.Once
+	pathOverride  atomic.Value // string; tests inject t.TempDir() path
+)
+
+func init() { persistOn.Store(true) }
+
+// SetPersistEnabled toggles persistence (default on).
+func SetPersistEnabled(on bool) { persistOn.Store(on) }
+
+// SetPersistPath overrides the state file path (empty restores default).
+func SetPersistPath(p string) { pathOverride.Store(p) }
+
+func statePath() string {
+	if v, ok := pathOverride.Load().(string); ok && v != "" {
+		return v
+	}
+	return constant.Path.Resolve(stateFileName)
+}
+
+type persistedNode struct {
+	Group         string    `json:"group"`
+	Node          string    `json:"node"`
+	FirstByte     []float64 `json:"firstByte,omitempty"`
+	PeakDownMbps  float64   `json:"peakDownMbps,omitempty"`
+	PeakAt        time.Time `json:"peakAt,omitempty"`
+	Successes     int64     `json:"successes,omitempty"`
+	LastSeen      time.Time `json:"lastSeen"`
+	CooldownUntil time.Time `json:"cooldownUntil,omitempty"`
+	ConsecFails   int64     `json:"consecFails,omitempty"`
+}
+
+type persistedSite struct {
+	Group string    `json:"group"`
+	Key   string    `json:"key"`
+	Node  string    `json:"node"`
+	Score float64   `json:"score"`
+	At    time.Time `json:"at"`
+}
+
+type persistedState struct {
+	Version int             `json:"version"`
+	Nodes   []persistedNode `json:"nodes,omitempty"`
+	Sites   []persistedSite `json:"sites,omitempty"`
+}
+
+// markDirty flags state for the next periodic flush. Caller may hold mu.
+func markDirty() {
+	if persistOn.Load() {
+		dirty.Store(true)
+	}
+}
+
+// maybeLoadAndStart is called from Configure: load once when enabled and
+// start the periodic flusher once.
+func maybeLoadAndStart() {
+	if !persistOn.Load() {
+		return
+	}
+	loadOnce.Do(loadState)
+	flusherOnce.Do(func() {
+		go func() {
+			t := time.NewTicker(flushInterval)
+			defer t.Stop()
+			for range t.C {
+				if dirty.Load() {
+					_ = Flush()
+				}
+			}
+		}()
+	})
+}
+
+// loadState reads the state file, silently ignoring missing/corrupt files
+// so persistence can never block kernel startup. Expired entries (nodes
+// inactive >24h, sites >6h, elapsed cooldowns) are dropped.
+func loadState() {
+	if !persistOn.Load() {
+		return
+	}
+	data, err := os.ReadFile(statePath())
+	if err != nil {
+		return
+	}
+	var st persistedState
+	if json.Unmarshal(data, &st) != nil {
+		return
+	}
+	now := time.Now()
+	mu.Lock()
+	defer mu.Unlock()
+	for _, pn := range st.Nodes {
+		if pn.Group == "" || pn.Node == "" || pn.LastSeen.IsZero() ||
+			now.Sub(pn.LastSeen) > nodeMaxAge {
+			continue
+		}
+		k := key(pn.Group, pn.Node)
+		if _, exists := nodes[k]; exists {
+			continue // never overwrite live state
+		}
+		a := &nodeAgg{
+			group: pn.Group, node: pn.Node,
+			firstByte:    append([]float64(nil), pn.FirstByte...),
+			peakDownMbps: pn.PeakDownMbps, peakAt: pn.PeakAt,
+			successes: pn.Successes, lastSeen: pn.LastSeen,
+		}
+		if now.Before(pn.CooldownUntil) {
+			a.cooldownUntil = pn.CooldownUntil
+			a.consecFails = pn.ConsecFails
+		}
+		nodes[k] = a
+	}
+	for _, ps := range st.Sites {
+		if ps.Group == "" || ps.Key == "" || ps.Node == "" ||
+			ps.At.IsZero() || now.Sub(ps.At) > siteMaxAge {
+			continue
+		}
+		mk := siteMapKey(ps.Group, ps.Key)
+		if _, exists := sites[mk]; !exists && len(sites) < siteCap {
+			sites[mk] = siteMem{node: ps.Node, score: ps.Score, at: ps.At}
+		}
+	}
+}
+
+// Flush atomically writes current aggregates to the state file
+// (tmp + rename). Safe to call from tests or graceful shutdown.
+func Flush() error {
+	if !persistOn.Load() {
+		return nil
+	}
+	dirty.Store(false)
+	now := time.Now()
+	st := persistedState{Version: stateVersion}
+	mu.Lock()
+	for _, a := range nodes {
+		if a.lastSeen.IsZero() || now.Sub(a.lastSeen) > nodeMaxAge {
+			continue
+		}
+		pn := persistedNode{
+			Group: a.group, Node: a.node,
+			FirstByte:    append([]float64(nil), a.firstByte...),
+			PeakDownMbps: a.peakDownMbps, PeakAt: a.peakAt,
+			Successes: a.successes, LastSeen: a.lastSeen,
+		}
+		if now.Before(a.cooldownUntil) {
+			pn.CooldownUntil = a.cooldownUntil
+			pn.ConsecFails = a.consecFails
+		}
+		st.Nodes = append(st.Nodes, pn)
+	}
+	for mk, s := range sites {
+		if now.Sub(s.at) > siteMaxAge {
+			continue
+		}
+		group, sk, ok := strings.Cut(mk, "\x00")
+		if !ok {
+			continue
+		}
+		st.Sites = append(st.Sites, persistedSite{
+			Group: group, Key: sk, Node: s.node, Score: s.score, At: s.at,
+		})
+	}
+	mu.Unlock()
+
+	data, err := json.Marshal(st)
+	if err != nil {
+		dirty.Store(true)
+		return err
+	}
+	path := statePath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		dirty.Store(true)
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		dirty.Store(true)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		dirty.Store(true)
+		return err
+	}
+	return nil
+}
+
+// resetPersistForTest re-arms load-once and clears dirty (tests only).
+func resetPersistForTest() {
+	loadOnce = sync.Once{}
+	dirty.Store(false)
+}
