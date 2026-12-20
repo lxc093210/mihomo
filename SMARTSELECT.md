@@ -21,7 +21,7 @@ Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支�
 - 拨号失败**同步**记冷却：立即 5 分钟，连续失败翻倍至 30 分钟，成功清零。下一次选择就跳过，不等异步统计。
 - 冷却节点权重硬地板 0.05，选择全路径排除冷却节点（全组都冷却才兜底）。
 - 失败记录在权重计算之前，失败立即删站点 pin，避免反复撞同一死入口。
-- 冷启动排序：冷却垫底、有成功记录优先、无探针数据垫底。
+- 冷启动排序：冷却垫底；探针延迟已知且差超过容差时低延迟优先探索（e 版），容差内/延迟未知时有成功记录优先、无探针数据垫底。
 
 ### 4. 优选集 + 同连接失败重试（c 版，Surge 机制）
 - smart 组维护优选集（候选前 3）；pin 列表不足 3 时补位到优选集，首选节点拨号失败时在**同一次连接内**立刻换下一个优选节点重试（最多 2 次），用户无感；失败节点照常同步进冷却、删 pin。
@@ -47,6 +47,15 @@ Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支�
 5. 选节点问题不许以「关 Smart 覆写」代替修内核。
 
 ## 更新日志
+
+### alpha-smartselect-20261220e（2026-12-20，WS 正常关闭误判 + 冷启动锁死修复）
+- 问题 1：`ws closed: 1000` 正常关闭被误判失败。线上证据：香港自动 05｜香港 SaaS googlevideo 连接 dl=4986、峰值 429.6 Mbps 却 fail=true，失败率被拉到 15.4%。改法仅 `component/smartselect/smartselect.go`：`Record()` 开头若 `Failed && DownloadBytes>0` 且错误含正常关闭（ws closed: 1000/1001、EOF、use of closed network connection、context canceled，忽略大小写）置 `Failed=false`，不记失败、不冷却、不删站点 pin。
+- 问题 2：新 Smart 组三毛-自动冷启动锁死配置第 1 个慢节点（33 节点含 60~80ms 亚太专线，连接全锁美国凤凰城 ttfb≈194ms）。根因：排序 proven 绝对优先于探针延迟 + pin 首选不重排。改法：候选排序抽到 `smartselect.LessCandidate`，探针延迟已知且差超过容差时低延迟优先探索，容差内/延迟未知仍 proven 优先（保留 b 版防死节点）；`smart.go` 冷/pin 路径（无权重）对优选集按此重排，权重路径不动；硬冷却/全路径排除/同连接重试不变。
+- 验证：
+  - 单测 `go test ./component/smartselect/...` 全过（新增 `TestNormalCloseNotFailure`：dl=4986 ws closed:1000 不计失败不冷却、dl=0 i/o timeout 仍失败冷却；`TestColdStartExploresFasterNode`：慢200 proven 排第1 + 快60 排第2 + 死节点冷却排第3，排序后快节点第一、死节点垫底，容差内 proven 优先、未知延迟不胜 proven）；`go vet ./component/smartselect/... ./adapter/outboundgroup/...` 通过。
+  - 部署：路由器备份 d 版 `clash_meta.bak-smartselect-d`，e 版装 `core/clash_meta` 重启 OpenClash，`/version` 返回 `alpha-smartselect-20261220e`；chatgpt 200、gstatic 204。
+  - 线上探索实测：三毛-自动探针凤凰城 173ms vs 日本-4 60ms（差 113 > 容差 100），触发 YouTube 连接后 metrics 显示三毛-自动走 `[三毛] 2x专线-日本-4 (IPv6)` 3 条、首字节中位 64ms、零失败，不再锁死凤凰城（其仅剩重启初期探针未就绪时 1 条）。
+  - 问题 1 线上：重启后计数清零，暂无 ws closed 新样本（events 中 ws closed 0 条）；以单测回归为准，待真实视频流量复核 05｜香港 SaaS 失败率。
 
 ### alpha-smartselect-20261220d（2026-12-20，修复 Stall 误杀冷却与站点记忆跨组隔离）
 - 收紧 `Record()` 的 `Stalled` 启发式判定：仅当非 UDP、有明确域名、已上传但 `DownloadBytes == 0 && FirstByteMs == 0` 且持续超过停滞阈值时才记为停滞；不再误伤 OCSP / HTTP 304 等正常 Keep-Alive 小包响应（如线上观测到的 `ocsp.digicert.com` `dl=756B`、`ctldl.windowsupdate.com` `dl=404B`）与无域名 UDP 保活。

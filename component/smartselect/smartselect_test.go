@@ -232,3 +232,76 @@ func TestSiteMemoryGroupIsolation(t *testing.T) {
 		t.Fatalf("SV group pin overwritten by HK group: %.4f vs %.4f", svPin, svOther)
 	}
 }
+
+func TestNormalCloseNotFailure(t *testing.T) {
+	Reset()
+	Configure(true, false, true, 8, 0)
+	// WS normal close after downloading: not a failure, no cooldown, pin kept
+	Record(Event{Group: "香港自动", Node: "05｜香港 SaaS", Host: "rr5---sn-a5mlrnlz.googlevideo.com",
+		Network: "tcp", FirstByteMs: 416, UploadBytes: 1000, DownloadBytes: 4986,
+		PeakDownMbps: 429.6, DurationMs: 60413, Failed: true, Error: "ws closed: 1000"})
+	if InCooldown("香港自动", "05｜香港 SaaS") {
+		t.Fatal("ws closed: 1000 after download must not cool down")
+	}
+	for _, n := range Metrics()["nodes"].([]NodeMetrics) {
+		if n.Failures != 0 || n.FailureRate != 0 {
+			t.Fatalf("normal close counted as failure: %+v", n)
+		}
+	}
+	if Events(1)[0].Failed {
+		t.Fatal("event must be normalized to Failed=false")
+	}
+	// case-insensitive variants with bytes downloaded
+	for _, e := range []string{"WS Closed: 1001", "EOF", "read: use of closed network connection", "context canceled"} {
+		Record(Event{Group: "G", Node: "N", Host: "a.com", DownloadBytes: 100, Failed: true, Error: e})
+	}
+	if InCooldown("G", "N") {
+		t.Fatal("normal-close variants must not cool down")
+	}
+	// real failure with no bytes still counts and cools
+	Record(Event{Group: "G", Node: "dead", Host: "a.com", DownloadBytes: 0, Failed: true, Error: "i/o timeout"})
+	if !InCooldown("G", "dead") {
+		t.Fatal("i/o timeout with 0 bytes must cool down")
+	}
+	for _, n := range Metrics()["nodes"].([]NodeMetrics) {
+		if n.Node == "dead" && n.Failures != 1 {
+			t.Fatalf("real failure not counted: %+v", n)
+		}
+	}
+}
+
+func TestColdStartExploresFasterNode(t *testing.T) {
+	Reset()
+	Configure(true, false, true, 8, 0)
+	// slow proven node first in config, fast unproven second, dead third
+	cands := []Candidate{
+		{Name: "slow", Delay: 200, Proven: true, Index: 0},
+		{Name: "fast", Delay: 60, Proven: false, Index: 1},
+		{Name: "dead", Delay: 0xffff, Cooled: true, Index: 2},
+	}
+	SortCandidates(cands, 100, false)
+	if cands[0].Name != "fast" {
+		t.Fatalf("must explore fast node, got order %s,%s,%s", cands[0].Name, cands[1].Name, cands[2].Name)
+	}
+	if cands[2].Name != "dead" {
+		t.Fatal("cooled dead node must stay last/excluded")
+	}
+	// within tolerance, proven keeps priority (no jitter churn)
+	cands = []Candidate{
+		{Name: "slow", Delay: 150, Proven: true, Index: 0},
+		{Name: "fast", Delay: 100, Proven: false, Index: 1},
+	}
+	SortCandidates(cands, 100, false)
+	if cands[0].Name != "slow" {
+		t.Fatal("within tolerance proven should keep priority")
+	}
+	// unknown delay unproven must not beat proven (b-version dead-node guard)
+	cands = []Candidate{
+		{Name: "slow", Delay: 200, Proven: true, Index: 0},
+		{Name: "unknown", Delay: 0xffff, Proven: false, Index: 1},
+	}
+	SortCandidates(cands, 100, false)
+	if cands[0].Name != "slow" {
+		t.Fatal("unknown-delay node must not beat proven")
+	}
+}

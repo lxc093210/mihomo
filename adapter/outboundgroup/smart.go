@@ -808,84 +808,48 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 	// a pinned candidate list is used as is, it is not padded from the rest.
 	// Exception: with smartselect-retry on, pad it to the preferred set
 	// (top 3) so a dead pinned node retries the next preferred node inside
-	// the same connection instead of failing the user-visible dial.
+	// the same connection instead of failing the user-visible dial. The
+	// padded set is then re-ranked by probe delay (see below) so a cold
+	// group pinned to a slow first-config node can explore faster nodes.
 	if weights == nil && len(selected) > 0 {
-		if !smartselect.RetryEnabled() || len(selected) >= 3 {
+		if !smartselect.RetryEnabled() {
 			return selected, softSkipped
 		}
 		minCount = 3
 	}
 
-	if len(selected) >= len(all) {
+	if weights != nil && len(selected) >= len(all) {
 		return selected, softSkipped
 	}
 
-	if len(selected) >= minCount {
+	if weights != nil && len(selected) >= minCount {
 		return selected[:minCount], softSkipped
 	}
 
 	hasPriority := len(s.policyPriority) > 0
 
-	type sortKey struct {
-		delay     uint16
-		suspected bool
-		cooled    bool
-		proven    bool
-		factor    float64
-		index     int
-	}
 	type keyedProxy struct {
 		proxy C.Proxy
-		key   sortKey
+		key   smartselect.Candidate
 	}
 
 	ranked := make([]keyedProxy, len(all))
 	for i, p := range all {
-		key := sortKey{
-			delay:     p.LastDelayForTestUrl(s.testUrl),
-			index:     i,
-			suspected: s.exitWatch.Suspected(wildcardTarget, p.Name()),
-			cooled:    smartselect.InCooldown(s.Name(), p.Name()),
-			proven:    smartselect.HasSuccess(s.Name(), p.Name()),
+		key := smartselect.Candidate{
+			Name: p.Name(), Delay: p.LastDelayForTestUrl(s.testUrl), Index: i,
+			Suspected: s.exitWatch.Suspected(wildcardTarget, p.Name()),
+			Cooled:    smartselect.InCooldown(s.Name(), p.Name()),
+			Proven:    smartselect.HasSuccess(s.Name(), p.Name()),
 		}
 		if hasPriority {
-			key.factor = s.getPriorityFactor(p.Name())
+			key.Factor = s.getPriorityFactor(p.Name())
 		}
 		ranked[i] = keyedProxy{proxy: p, key: key}
 	}
-
-	// delays within the tolerance count as equal, so a jittering delay does not reorder the list
-	less := func(a, b sortKey) bool {
-		if a.cooled != b.cooled {
-			return !a.cooled
-		}
-		if a.suspected != b.suspected {
-			return !a.suspected
-		}
-		if a.proven != b.proven {
-			return a.proven
-		}
-		if hasPriority && a.factor != b.factor {
-			return a.factor > b.factor
-		}
-		if s.tolerance > 0 {
-			var diff uint16
-			if a.delay > b.delay {
-				diff = a.delay - b.delay
-			} else {
-				diff = b.delay - a.delay
-			}
-			if diff <= s.tolerance {
-				return a.index < b.index
-			}
-		}
-		if (a.delay == 0) != (b.delay == 0) {
-			return b.delay == 0
-		}
-		if a.delay != b.delay {
-			return a.delay < b.delay
-		}
-		return a.index < b.index
+	// Cold-start ranking in smartselect: cooled/suspected lose; much lower
+	// known probe delay beats proven-only priority (explore faster nodes).
+	less := func(a, b smartselect.Candidate) bool {
+		return smartselect.LessCandidate(a, b, s.tolerance, hasPriority)
 	}
 
 	filtered := make([]keyedProxy, 0, len(all))
@@ -917,10 +881,10 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 	sort.SliceStable(filtered, func(i, j int) bool { return less(filtered[i].key, filtered[j].key) })
 
 	for _, kp := range filtered {
-		selected = append(selected, kp.proxy)
 		if len(selected) >= minCount {
 			break
 		}
+		selected = append(selected, kp.proxy)
 	}
 
 	rankedSorted := false
@@ -983,6 +947,18 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 				selected = append(selected, p)
 				break
 			}
+		}
+	}
+	// Cold/pinned path (no weights): re-rank preferred set by probe delay
+	// so a slow proven pin cannot lock out a much faster unproven node.
+	if weights == nil && len(selected) > 1 {
+		keyByName := make(map[string]smartselect.Candidate, len(ranked))
+		for _, kp := range ranked {
+			keyByName[kp.proxy.Name()] = kp.key
+		}
+		sort.SliceStable(selected, func(i, j int) bool { return less(keyByName[selected[i].Name()], keyByName[selected[j].Name()]) })
+		if len(selected) > minCount {
+			selected = selected[:minCount]
 		}
 	}
 	return selected, softSkipped

@@ -146,8 +146,8 @@ var (
 	events int64
 )
 
-func key(group, node string) string        { return group + "\x00" + node }
-func siteMapKey(group, sk string) string   { return group + "\x00" + sk }
+func key(group, node string) string      { return group + "\x00" + node }
+func siteMapKey(group, sk string) string { return group + "\x00" + sk }
 
 func cooldownFor(consec int64) time.Duration {
 	d := cooldownOn
@@ -202,10 +202,100 @@ func HasSuccess(group, node string) bool {
 	return a != nil && a.successes > 0
 }
 
+// Candidate is one node's cold-start ranking inputs. Delay is the probe
+// delay (proxy.LastDelayForTestUrl); 0 or 0xffff means unknown/not alive.
+type Candidate struct {
+	Name      string
+	Delay     uint16
+	Cooled    bool
+	Suspected bool
+	Proven    bool
+	Factor    float64
+	Index     int
+}
+
+func delayKnown(d uint16) bool { return d != 0 && d != 0xffff }
+
+// LessCandidate ranks cold-start candidates. Cooled/suspected always lose.
+// A proven node no longer permanently locks out unproven nodes: when both
+// probe delays are known and differ by more than the tolerance, the lower
+// delay wins, so a new group can explore a much faster node instead of
+// staying on the first config entry that happened to succeed. Within the
+// tolerance (or with unknown delays) proven nodes keep priority, preserving
+// the b-version guard against cold-starting onto dead nodes.
+func LessCandidate(a, b Candidate, tolerance uint16, hasPriority bool) bool {
+	if a.Cooled != b.Cooled {
+		return !a.Cooled
+	}
+	if a.Suspected != b.Suspected {
+		return !a.Suspected
+	}
+	if delayKnown(a.Delay) && delayKnown(b.Delay) {
+		var diff uint16
+		if a.Delay > b.Delay {
+			diff = a.Delay - b.Delay
+		} else {
+			diff = b.Delay - a.Delay
+		}
+		if diff > tolerance {
+			return a.Delay < b.Delay
+		}
+		// within tolerance: fall through to proven/index tie-breaks
+		if a.Proven != b.Proven {
+			return a.Proven
+		}
+		if hasPriority && a.Factor != b.Factor {
+			return a.Factor > b.Factor
+		}
+		return a.Index < b.Index
+	}
+	if a.Proven != b.Proven {
+		return a.Proven
+	}
+	if hasPriority && a.Factor != b.Factor {
+		return a.Factor > b.Factor
+	}
+	if delayKnown(a.Delay) != delayKnown(b.Delay) {
+		return delayKnown(a.Delay)
+	}
+	if a.Delay != b.Delay {
+		return a.Delay < b.Delay
+	}
+	return a.Index < b.Index
+}
+
+// SortCandidates sorts in place by LessCandidate (stable).
+func SortCandidates(c []Candidate, tolerance uint16, hasPriority bool) {
+	sort.SliceStable(c, func(i, j int) bool {
+		return LessCandidate(c[i], c[j], tolerance, hasPriority)
+	})
+}
+
+// isNormalClose reports whether err is a normal transport close (peer or
+// client hung up after data flowed), not a node failure.
+func isNormalClose(err string) bool {
+	e := strings.ToLower(err)
+	for _, s := range []string{
+		"ws closed: 1000", "ws closed: 1001", "eof",
+		"use of closed network connection", "context canceled",
+	} {
+		if strings.Contains(e, s) {
+			return true
+		}
+	}
+	return false
+}
+
 // Record stores one finished connection. Called on close / dial failure only.
 func Record(e Event) {
 	if !enabled.Load() {
 		return
+	}
+	// A normal close after bytes were downloaded (e.g. WS close 1000 at the
+	// end of a video segment) is not a failure: do not count it, cool the
+	// node down, or drop its site pins.
+	if e.Failed && e.DownloadBytes > 0 && isNormalClose(e.Error) {
+		e.Failed = false
 	}
 	if e.Time.IsZero() {
 		e.Time = time.Now()
