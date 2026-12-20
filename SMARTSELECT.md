@@ -48,6 +48,16 @@ Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支�
 
 ## 更新日志
 
+### alpha-smartselect-20261220d（2026-12-20，修复 Stall 误杀冷却与站点记忆跨组隔离）
+- 收紧 `Record()` 的 `Stalled` 启发式判定：仅当非 UDP、有明确域名、已上传但 `DownloadBytes == 0 && FirstByteMs == 0` 且持续超过停滞阈值时才记为停滞；不再误伤 OCSP / HTTP 304 等正常 Keep-Alive 小包响应（如线上观测到的 `ocsp.digicert.com` `dl=756B`、`ctldl.windowsupdate.com` `dl=404B`）与无域名 UDP 保活。
+- 停滞冷却改为连续 2 次真实 0 字节停滞才触发 5 分钟硬冷却，且每累计 10 次成功连接衰减 1 次历史 `stalls`，消除单次偶发误杀与永久 `-0.05` 扣分。
+- 站点记忆 `sites` 按 `group` 隔离（`siteMapKey(group, sk)`），避免 `香港自动` / `硅谷自动` / `自动选择` 对同一域名、后缀或 ASN 互相覆盖 pin。
+- 改动面：仅改 `component/smartselect/smartselect.go`、`component/smartselect/smartselect_test.go` 与本文件，零改动协议 outbound 与 `smart.go`。
+- 验证：
+  - 单测：`go test -v ./component/smartselect/...` 8/8 PASS（新增 `TestStallFalsePositiveAndDecay`、`TestSiteMemoryGroupIsolation`），`go vet ./component/smartselect/...` 通过；
+  - 编译与校验：`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -tags with_gvisor` 产出 `clash_meta`（63.5 MB），路由器 `clash_meta -t` 配置测试通过（1485ms）；
+  - 线上实测：`/version` 返回 `alpha-smartselect-20261220d`；经 OpenClash 代理实测 `gstatic_204=204`（0.82s）、`youtube=200`（1.95s）、`chatgpt=200`（0.65s）；`/smartselect/metrics` 显示 `enabled=true, retryEnabled=true, kickEnabled=false, failures=0, stalls=0`（`硅谷自动 -> 01｜硅谷 HY2` 162ms / 47.45 Mbps）。
+
 ### alpha-smartselect-20261220c（2026-12-20，Surge 机制补齐）
 - 优选集+同连接失败重试：pin 列表补位到前 3 优选集，首选拨号失败同连接内换下一个重试（最多 2 次，UDP 只重试 1 次防重复 NAT 映射），开关 `smartselect-retry` 默认开。
 - 丢包惩罚可配：`smartselect-loss-penalty-ms`，默认仍 12.8ms/1%（不擅自改），可调到 Surge 的 50。

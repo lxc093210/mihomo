@@ -126,6 +126,7 @@ type nodeAgg struct {
 	lastSeen      time.Time
 	cooldownUntil time.Time
 	consecFails   int64
+	consecStalls  int64
 	successes     int64
 	lastFailNote  time.Time
 }
@@ -145,7 +146,8 @@ var (
 	events int64
 )
 
-func key(group, node string) string { return group + "\x00" + node }
+func key(group, node string) string        { return group + "\x00" + node }
+func siteMapKey(group, sk string) string   { return group + "\x00" + sk }
 
 func cooldownFor(consec int64) time.Duration {
 	d := cooldownOn
@@ -208,8 +210,11 @@ func Record(e Event) {
 	if e.Time.IsZero() {
 		e.Time = time.Now()
 	}
-	// stall heuristic: uploaded something, waited, got (almost) nothing back
-	if !e.Failed && e.UploadBytes > 0 && e.DownloadBytes < 1024 && e.DurationMs > StallSeconds()*1000 {
+	// stall heuristic: only true 0-byte non-UDP TCP stalls with a known host
+	// (do not flag normal Keep-Alive small responses like OCSP/HTTP 304 where
+	// DownloadBytes > 0 or FirstByteMs > 0, or anonymous UDP keep-alives).
+	if !e.Failed && e.UploadBytes > 0 && e.DownloadBytes == 0 && e.FirstByteMs == 0 &&
+		e.Host != "" && !strings.EqualFold(e.Network, "udp") && e.DurationMs > StallSeconds()*1000 {
 		e.Stalled = true
 	}
 	mu.Lock()
@@ -239,11 +244,22 @@ func Record(e Event) {
 	} else if !e.Stalled {
 		a.successes++
 		a.consecFails = 0
+		a.consecStalls = 0
 		a.cooldownUntil = time.Time{}
+		// Decay historical stall count on sustained successes so past stalls
+		// do not permanently dock a recovered node forever.
+		if a.stalls > 0 && a.successes%10 == 0 {
+			a.stalls--
+		}
 	}
 	if e.Stalled {
 		a.stalls++
-		a.cooldownUntil = e.Time.Add(cooldownOn)
+		a.consecStalls++
+		// Require 2 consecutive real 0-byte stalls before hard-cooling a node,
+		// preventing a single transient connection from knocking out a healthy node.
+		if a.consecStalls >= 2 {
+			a.cooldownUntil = e.Time.Add(cooldownOn)
+		}
 	}
 	if e.FirstByteMs > 0 {
 		a.firstByte = appendSample(a.firstByte, float64(e.FirstByteMs))
@@ -259,23 +275,26 @@ func Record(e Event) {
 		}
 	}
 	// site memory: exact host, domain suffix and ASN (when known) all
-	// remember the node that served them well (Surge-style site memory).
+	// remember the node that served them well, scoped per group so smart
+	// groups do not overwrite each other's pins.
 	if e.Host != "" && !e.Failed && !e.Stalled && e.FirstByteMs > 0 {
 		score := 1000.0 / (1000.0 + float64(e.FirstByteMs))
-		for _, k := range SiteKeys(e.Host, e.ASN) {
-			if old, ok := sites[k]; !ok || score >= old.score || e.Time.Sub(old.at) > time.Hour {
+		for _, sk := range SiteKeys(e.Host, e.ASN) {
+			mk := siteMapKey(e.Group, sk)
+			if old, ok := sites[mk]; !ok || score >= old.score || e.Time.Sub(old.at) > time.Hour {
 				if len(sites) < siteCap || ok {
-					sites[k] = siteMem{node: e.Node, score: score, at: e.Time}
+					sites[mk] = siteMem{node: e.Node, score: score, at: e.Time}
 				}
 			}
 		}
 	}
 	// failure drops every site-memory pin pointing at the failed node for
-	// this host/suffix/ASN, so it cannot be re-pinned by stale memory.
+	// this group + host/suffix/ASN, so it cannot be re-pinned by stale memory.
 	if e.Failed && e.Host != "" {
-		for _, k := range SiteKeys(e.Host, e.ASN) {
-			if old, ok := sites[k]; ok && old.node == e.Node {
-				delete(sites, k)
+		for _, sk := range SiteKeys(e.Host, e.ASN) {
+			mk := siteMapKey(e.Group, sk)
+			if old, ok := sites[mk]; ok && old.node == e.Node {
+				delete(sites, mk)
 			}
 		}
 	}
@@ -377,8 +396,8 @@ func AdjustWeight(in ScoreInput) float64 {
 	var site siteMem
 	hasSite := false
 	siteScale := 1.0
-	for i, k := range SiteKeys(in.Host, in.ASN) {
-		if v, ok := sites[k]; ok {
+	for i, sk := range SiteKeys(in.Host, in.ASN) {
+		if v, ok := sites[siteMapKey(in.Group, sk)]; ok {
 			site, hasSite = v, true
 			siteScale = []float64{1, 0.7, 0.5}[i]
 			if i > 2 {

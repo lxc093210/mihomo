@@ -152,11 +152,83 @@ func TestSiteMemorySuffixASNAndFailureDrop(t *testing.T) {
 	// failure drops host+suffix+ASN pins for that node (pin-leak regression)
 	Record(Event{Group: "G", Node: "good", Host: "a.example.com", ASN: "13335", Failed: true, Error: "i/o timeout"})
 	mu.Lock()
-	_, hostOK := sites["host:a.example.com"]
-	_, suffixOK := sites["suffix:example.com"]
-	_, asnOK := sites["asn:13335"]
+	_, hostOK := sites[siteMapKey("G", "host:a.example.com")]
+	_, suffixOK := sites[siteMapKey("G", "suffix:example.com")]
+	_, asnOK := sites[siteMapKey("G", "asn:13335")]
 	mu.Unlock()
 	if hostOK || suffixOK || asnOK {
 		t.Fatal("failure must drop all site pins for the failed node")
+	}
+}
+
+func TestStallFalsePositiveAndDecay(t *testing.T) {
+	Reset()
+	Configure(true, false, true, 8, 0)
+	// Normal Keep-Alive small response (OCSP / HTTP 304) must NOT stall or cooldown
+	Record(Event{Group: "洛杉矶自动", Node: "HY2", Host: "ocsp.digicert.com", Network: "tcp",
+		FirstByteMs: 120, UploadBytes: 300, DownloadBytes: 756, DurationMs: 30491})
+	Record(Event{Group: "洛杉矶自动", Node: "HY2", Host: "ctldl.windowsupdate.com", Network: "tcp",
+		FirstByteMs: 150, UploadBytes: 250, DownloadBytes: 404, DurationMs: 65640})
+	// Anonymous UDP keep-alive must NOT stall or cooldown
+	Record(Event{Group: "硅谷自动", Node: "HY2", Host: "", Network: "udp",
+		UploadBytes: 64, DownloadBytes: 0, DurationMs: 60613})
+	if InCooldown("洛杉矶自动", "HY2") || InCooldown("硅谷自动", "HY2") {
+		t.Fatal("small keep-alive or anonymous UDP must not trigger cooldown")
+	}
+	for _, ev := range Events(3) {
+		if ev.Stalled {
+			t.Fatalf("unexpected stalled=true on %+v", ev)
+		}
+	}
+
+	// Real 0-byte TCP stall: 1st stall records but does not hard-cool; 2nd consecutive stall cools
+	Record(Event{Group: "G", Node: "S", Host: "dead.example.com", Network: "tcp",
+		UploadBytes: 512, DownloadBytes: 0, FirstByteMs: 0, DurationMs: 15000})
+	if !Events(1)[0].Stalled {
+		t.Fatal("expected real 0-byte TCP stall to set Stalled=true")
+	}
+	if InCooldown("G", "S") {
+		t.Fatal("single stall must not hard-cool immediately")
+	}
+	Record(Event{Group: "G", Node: "S", Host: "dead2.example.com", Network: "tcp",
+		UploadBytes: 512, DownloadBytes: 0, FirstByteMs: 0, DurationMs: 15000})
+	if !InCooldown("G", "S") {
+		t.Fatal("2 consecutive real stalls must trigger cooldown")
+	}
+
+	// Sustained successes clear cooldown and decay historical stalls
+	for i := 0; i < 10; i++ {
+		Record(Event{Group: "G", Node: "S", Host: "ok.example.com", Network: "tcp",
+			FirstByteMs: 100, UploadBytes: 200, DownloadBytes: 4096, DurationMs: 500})
+	}
+	if InCooldown("G", "S") {
+		t.Fatal("successes must clear stall cooldown")
+	}
+	mu.Lock()
+	stallsLeft := nodes[key("G", "S")].stalls
+	mu.Unlock()
+	if stallsLeft >= 2 {
+		t.Fatalf("expected stalls to decay after 10 successes, still %d", stallsLeft)
+	}
+}
+
+func TestSiteMemoryGroupIsolation(t *testing.T) {
+	Reset()
+	Configure(true, false, true, 8, 0)
+	Record(Event{Group: "香港自动", Node: "HK-04", Host: "www.youtube.com", ASN: "15169",
+		FirstByteMs: 80, DownloadBytes: 1 << 20, DurationMs: 1000})
+	Record(Event{Group: "硅谷自动", Node: "SV-01", Host: "www.youtube.com", ASN: "15169",
+		FirstByteMs: 150, DownloadBytes: 1 << 20, DurationMs: 1000})
+
+	// Both groups must keep their own independent pin for www.youtube.com
+	hkPin := AdjustWeight(ScoreInput{Group: "香港自动", Node: "HK-04", Host: "www.youtube.com", ASN: "15169", BaseWeight: 0.8, LatencyMs: 100})
+	hkOther := AdjustWeight(ScoreInput{Group: "香港自动", Node: "HK-02", Host: "www.youtube.com", ASN: "15169", BaseWeight: 0.8, LatencyMs: 100})
+	svPin := AdjustWeight(ScoreInput{Group: "硅谷自动", Node: "SV-01", Host: "www.youtube.com", ASN: "15169", BaseWeight: 0.8, LatencyMs: 150})
+	svOther := AdjustWeight(ScoreInput{Group: "硅谷自动", Node: "SV-02", Host: "www.youtube.com", ASN: "15169", BaseWeight: 0.8, LatencyMs: 150})
+	if hkPin <= hkOther {
+		t.Fatalf("HK group pin lost: %.4f vs %.4f", hkPin, hkOther)
+	}
+	if svPin <= svOther {
+		t.Fatalf("SV group pin overwritten by HK group: %.4f vs %.4f", svPin, svOther)
 	}
 }
