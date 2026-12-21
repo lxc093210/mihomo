@@ -561,7 +561,7 @@ func TestKVersionFixes(t *testing.T) {
 	if siteScaleFor("host:google.com") != 1 || siteScaleFor("suffix:google.com") != 0.7 || siteScaleFor("asn:15169") != 0.5 {
 		t.Fatal("site scale prefix mapping wrong")
 	}
-	keys := SiteKeys("google.com", "15169")
+	keys := SiteKeys("example.com", "15169")
 	if len(keys) != 2 || keys[1] != "asn:15169" || siteScaleFor(keys[1]) != 0.5 {
 		t.Fatalf("2-label keys/scale wrong: %v", keys)
 	}
@@ -711,5 +711,91 @@ func TestMVersionSlowPinAndExplore(t *testing.T) {
 	rec("node-c", 500)
 	if got := ExplorePick("G", "node-a", 180, 100, []Candidate{{Name: "node-c", Delay: 157}}); got != "" {
 		t.Fatalf("sampled-slow node explored again: %q", got)
+	}
+}
+
+// n: burst scoring, pre-connection guard, ecosystem site merge, align.
+func TestNVersionSurgeAlign(t *testing.T) {
+	Reset()
+	Configure(true, false, true, 8, 0)
+	// burst: same first byte, node-a delivers 512KB in 300ms, node-b 2s.
+	// Incremental penalty b = min(2000-100,1200)*0.25=300ms effective.
+	for i := 0; i < 5; i++ {
+		Record(Event{Group: "G", Node: "node-a", Host: "a.example", FirstByteMs: 100, BurstMs: 300, UploadBytes: 100, DownloadBytes: BurstBytes})
+		Record(Event{Group: "G", Node: "node-b", Host: "a.example", FirstByteMs: 100, BurstMs: 2000, UploadBytes: 100, DownloadBytes: BurstBytes})
+	}
+	wa := AdjustWeight(ScoreInput{Group: "G", Node: "node-a", Host: "a.example", BaseWeight: 0.8, LatencyMs: 100})
+	wb := AdjustWeight(ScoreInput{Group: "G", Node: "node-b", Host: "a.example", BaseWeight: 0.8, LatencyMs: 100})
+	if wa-wb < 0.05 {
+		t.Fatalf("burst gap too small: a=%f b=%f", wa, wb)
+	}
+	// under-threshold / failed connections contribute no burst sample
+	Record(Event{Group: "G", Node: "node-c", Host: "a.example", FirstByteMs: 100, BurstMs: 5000, UploadBytes: 100, DownloadBytes: 1000})
+	Record(Event{Group: "G", Node: "node-c", Host: "a.example", FirstByteMs: 100, BurstMs: 5000, UploadBytes: 100, DownloadBytes: BurstBytes, Failed: true, Error: "dial timeout"})
+	for _, n := range Metrics()["nodes"].([]NodeMetrics) {
+		if n.Node == "node-a" && (n.BurstMedMs != 300 || n.BurstSamples != 5) {
+			t.Fatalf("node-a burst metrics=%+v", n)
+		}
+		if n.Node == "node-c" && n.BurstSamples != 0 {
+			t.Fatalf("node-c burst samples=%d want 0", n.BurstSamples)
+		}
+	}
+	// pre-connection: neutral, no connection/success/failure, no weight cut
+	before := Metrics()["totalEvents"].(int64)
+	if Record(Event{Group: "G", Node: "node-a", Host: "a.example", Preconnect: true, Failed: true, Error: "eof"}) {
+		t.Fatal("preconnect counted as real failure")
+	}
+	if Record(Event{Group: "G", Node: "node-a", Host: "a.example"}) {
+		t.Fatal("0/0 non-failed counted as failure")
+	}
+	if got := Metrics()["totalEvents"].(int64); got != before {
+		t.Fatalf("preconnect polluted events %d->%d", before, got)
+	}
+	if w := AdjustWeight(ScoreInput{Group: "G", Node: "node-a", BaseWeight: 0.8, Neutral: true, Failed: true}); w != 0.8 {
+		t.Fatalf("neutral weight=%f want 0.8", w)
+	}
+	// dial failure 0/0 without Preconnect flag is still a real failure
+	if !Record(Event{Group: "G", Node: "node-d", Host: "a.example", Failed: true, Error: "dial tcp: i/o timeout"}) {
+		t.Fatal("dial failure neutralized")
+	}
+	if !InCooldown("G", "node-d") {
+		t.Fatal("dial failure not cooled")
+	}
+	// ecosystem merge: youtube + googlevideo + googleapis share eco pin
+	Reset()
+	Configure(true, false, true, 8, 0)
+	for _, h := range []string{"www.youtube.com", "rr1.googlevideo.com", "www.googleapis.com", "mail.google.co.uk", "fonts.gstatic.com"} {
+		if EcosystemOf(h) != "google" {
+			t.Fatalf("EcosystemOf(%s)=%q", h, EcosystemOf(h))
+		}
+	}
+	for h, want := range map[string]string{
+		"outlook.office.com": "microsoft", "login.microsoftonline.com": "microsoft",
+		"chatgpt.com": "openai", "files.oaiusercontent.com": "openai",
+		"google.evil.example": "", "evilgoogle.example": "", "example.com": "",
+	} {
+		if got := EcosystemOf(h); got != want {
+			t.Fatalf("EcosystemOf(%s)=%q want %q", h, got, want)
+		}
+	}
+	Record(Event{Group: "G", Node: "node-a", Host: "www.youtube.com", FirstByteMs: 80, UploadBytes: 100, DownloadBytes: 5000})
+	// googlevideo host gets site bonus for node-a via eco key (scale 0.85)
+	wEco := AdjustWeight(ScoreInput{Group: "G", Node: "node-a", Host: "rr1.googlevideo.com", BaseWeight: 0.8, LatencyMs: 80})
+	wNone := AdjustWeight(ScoreInput{Group: "G", Node: "node-b", Host: "rr1.googlevideo.com", BaseWeight: 0.8, LatencyMs: 80})
+	if wEco <= wNone {
+		t.Fatalf("eco site bonus missing: a=%f b=%f", wEco, wNone)
+	}
+	if ks := SiteKeys("www.youtube.com", ""); len(ks) == 0 || ks[0] != "eco:google" {
+		t.Fatalf("SiteKeys eco first: %v", ks)
+	}
+	// concurrent alignment: first pick remembered 500ms, second aligned
+	if got := AlignPick("G", "www.youtube.com", "node-a", []string{"node-a", "node-b"}); got != "" {
+		t.Fatalf("first pick aligned to %q", got)
+	}
+	if got := AlignPick("G", "rr1.googlevideo.com", "node-b", []string{"node-b", "node-a"}); got != "node-a" {
+		t.Fatalf("concurrent eco pick=%q want node-a", got)
+	}
+	if got := AlignPick("G", "rr1.googlevideo.com", "node-b", []string{"node-b"}); got != "" {
+		t.Fatalf("align to absent node %q", got)
 	}
 }

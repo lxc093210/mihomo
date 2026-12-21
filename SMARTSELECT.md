@@ -13,7 +13,8 @@ Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支�
 ### 2. 智选评分进 smart 组权重
 - 抖动惩罚封顶 20ms；丢包惩罚默认 1% ≈ +12.8ms，可配 `smartselect-loss-penalty-ms`（Surge 约 50，默认不改）。k 版起衰减真实失败率（connections>=3）与上游重传率取 max 一并进惩罚；延迟因子 Exp(-eff/800) 占权重 0.4。
 - 冷却期禁止带宽加分抵扣；被动带宽加分收窄并带时间衰减。
-- 站点记忆：精确域名、域名后缀、ASN（prefer-asn 开时）三级记忆好用节点并加分（权重 1/0.7/0.5），慢传输同站自比免责；节点失败时三级 pin 一并删除。
+- 站点记忆：精确域名、域名后缀、ASN（prefer-asn 开时）三级记忆好用节点并加分（权重 1/0.7/0.5），慢传输同站自比免责；节点失败时三级 pin 一并删除。n 版起 Google/Microsoft/OpenAI 跨域名生态归同一逻辑站点（eco 键优先、权重 0.85），新站点 500ms 内并发连接复用同一首选出口。
+- 首 512KB 突发耗时评分（n 版，对齐 Surge First-MB）：数据路径 atomic 累计下行、首次跨 512KB 记时间戳，连接结束随 Record 上报，每节点中位数（>=3 样本）参与评分；只罚超出首字节的增量传输时间（四分之一权重、上限 300ms 有效延迟），不与首字节双重惩罚。浏览器预连接空关（0 字节）中性忽略。
 - 不依赖 LightGBM（`uselightgbm: false`），评分可解释、可审计。
 - 一键回滚：配置 `smartselect-disable: true` 回到上游原行为。
 - 慢赢家让位 + 轻探索（m 版）：赢家真实首字节中位劣于同组最佳已采样节点超过相对阈值 max(组容差, 快节点中位 50%) 且持续 5 次成功记录（100% 通用相对指标，无节点名/地区/协议特化），主动释放 unwrap pin 并清站点记忆（每节点 10 分钟至多一次防乒乓）；选路时已采样快节点直接前置。低样本（<3 次成功）且探针延迟按同一相对阈值明显更低的新节点每组每 3 分钟至多放行 1 条真实连接探索采集样本（通用 epsilon-greedy 低频），避免新节点永不入选。
@@ -54,6 +55,12 @@ Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支�
 5. 选节点问题不许以「关 Smart 覆写」代替修内核。
 
 ## 更新日志
+
+### alpha-smartselect-20261221n（2026-12-21，对齐 Surge Smart 3.0 三项通用能力）
+- ①首 512KB 突发耗时：smart.go 新增 burstConn/burstPacketConn 钩子（零协议层改动），atomic 累计下行、首次跨 512KB CAS 记 burstMs，跨过后 wrapper 可被 copy 引擎剥离恢复 splice；Record 只收下载>=512KB 且未失败的样本，每节点中位数进 AdjustWeight：惩罚=min(burstMed-首字节中位, 1200)*0.25，上限 300ms 有效延迟——BurstMs 含首字节等待，只罚增量传输不双罚（100ms 首字节/2s 突发罚 300ms，100/300ms 罚 50ms）；metrics 新增 burstMedianMs/burstSamples，样本随 state 持久化。边播边下长尾不跨阈值天然不采样。
+- ②预连接空关中性：已建立连接 0 上/0 下关闭（闭包回调标记 Preconnect，拨号失败不标记）Record 直接中性返回，不计连接/成功/失败、不进样本与审计 ring，AdjustWeight Neutral 原样返回 BaseWeight；非失败 0/0 同样中性，拨号失败 0/0 仍真失败进冷却。
+- ③生态域名合并+并发对齐：EcosystemOf 按可注册域名归 Google（google.*/gstatic/googleapis/recaptcha/youtube/googlevideo）、Microsoft（microsoft/microsoftonline/live/outlook/office/sharepoint）、OpenAI（chatgpt/openai/oaistatic/oaiusercontent），eco 键排 SiteKeys 首位、站点加分权重 0.85，页面/媒体/认证同 pin；google.evil.example 等仿冒不匹配。AlignPick：新站点首选记 500ms 固定窗口（命中不延长），窗口内同站/同生态并发连接对齐同一出口，冷却节点不对齐。
+- 验证：新增单测 TestNVersionSurgeAlign（突发权重差、未跨阈值/失败不采样、预连接中性且拨号失败仍冷却、生态匹配与仿冒拒绝、eco 加分、并发对齐）；k 版站点键单测改用非生态域名。`go test ./component/smartselect/...` 全过，vet 三包通过。部署 core/clash_meta 重启，`/version`=`alpha-smartselect-20261221n`，经代理 4 次 2MB 下载事件 burstMs 271~368ms、metrics 该节点 burstMedianMs=321/burstSamples=4，chatgpt 200、gstatic 204，kick 关，机上无备份/tmp 残留。
 
 ### alpha-smartselect-20261221m（2026-12-21，慢 pin 释放 + epsilon-greedy 轻探索）
 - 问题（l 版 2 小时实测，1649 条零失败）：旧赢家黏性过强。硅谷 HY2 真实首字节 434~436ms 吃 2196+ 条，Reality备 167ms 仅 18 条；洛杉矶 Reality 590ms 黏住 api.telegram.org 327 条，新节点 Portland HY2 探针 157ms 两小时 0 条；三毛凤凰城 272ms/抖动 153ms 93 条 vs 日本-4 95ms、新加坡-2 80ms。根因：adoptUnwrapWinner 每拨号重钉赢家、探针延迟≠真实首字节（硅谷 HY2 探针快真实慢）、新节点无样本无权重永不入选。

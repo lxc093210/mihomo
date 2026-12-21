@@ -82,22 +82,30 @@ func StallSeconds() int64 {
 // ---- events ----
 
 type Event struct {
-	Time          time.Time `json:"time"`
-	Group         string    `json:"group"`
-	Node          string    `json:"node"`
-	Host          string    `json:"host"`
-	Network       string    `json:"network"`
-	ASN           string    `json:"asn,omitempty"`
-	ConnectMs     int64     `json:"connectMs"`
-	FirstByteMs   int64     `json:"firstByteMs"`
-	UploadBytes   int64     `json:"uploadBytes"`
-	DownloadBytes int64     `json:"downloadBytes"`
-	PeakDownMbps  float64   `json:"peakDownMbps"`
-	DurationMs    int64     `json:"durationMs"`
-	LossRate      float64   `json:"lossRate"`
-	Stalled       bool      `json:"stalled"`
-	Failed        bool      `json:"failed"`
-	Error         string    `json:"error,omitempty"`
+	Time        time.Time `json:"time"`
+	Group       string    `json:"group"`
+	Node        string    `json:"node"`
+	Host        string    `json:"host"`
+	Network     string    `json:"network"`
+	ASN         string    `json:"asn,omitempty"`
+	ConnectMs   int64     `json:"connectMs"`
+	FirstByteMs int64     `json:"firstByteMs"`
+	// BurstMs: time from connection start until cumulative download first
+	// crossed BurstBytes (512KB); 0 = never crossed (n, Surge first-MB
+	// latency). Counted with atomics on the data path, reported at close.
+	BurstMs int64 `json:"burstMs,omitempty"`
+	// Preconnect: established connection closed before the client sent or
+	// received any byte (browser pre-connection). Neutral. Dial failures
+	// never set it.
+	Preconnect    bool    `json:"preconnect,omitempty"`
+	UploadBytes   int64   `json:"uploadBytes"`
+	DownloadBytes int64   `json:"downloadBytes"`
+	PeakDownMbps  float64 `json:"peakDownMbps"`
+	DurationMs    int64   `json:"durationMs"`
+	LossRate      float64 `json:"lossRate"`
+	Stalled       bool    `json:"stalled"`
+	Failed        bool    `json:"failed"`
+	Error         string  `json:"error,omitempty"`
 }
 
 type KickAudit struct {
@@ -135,6 +143,12 @@ const (
 	pinReleaseCooldown = 10 * time.Minute
 	exploreInterval    = 3 * time.Minute
 	exploreMinSamples  = 3
+	// n: burst (first-512KB) scoring + new-site concurrent alignment.
+	BurstBytes      = 512 * 1024
+	burstMinSamples = 3
+	burstPenaltyCap = 300.0 // ms of effective-delay penalty at most
+	alignWindow     = 500 * time.Millisecond
+	recentPickCap   = 512
 )
 
 type nodeAgg struct {
@@ -144,6 +158,7 @@ type nodeAgg struct {
 	lastDecay     time.Time
 	stalls        int64
 	firstByte     []float64 // ms samples
+	burst         []float64 // ms to first BurstBytes downloaded
 	throughput    []float64 // Mbps samples (avg over conn)
 	peakDownMbps  float64
 	peakAt        time.Time
@@ -157,6 +172,11 @@ type nodeAgg struct {
 	lastPinRel    time.Time
 }
 
+type pickMem struct {
+	node string
+	at   time.Time
+}
+
 type siteMem struct {
 	node  string
 	score float64
@@ -164,13 +184,14 @@ type siteMem struct {
 }
 
 var (
-	mu        sync.Mutex
-	ring      = make([]Event, 0, ringSize)
-	kicks     = make([]KickAudit, 0, 128)
-	nodes     = map[string]*nodeAgg{}
-	sites     = map[string]siteMem{}
-	exploreAt = map[string]time.Time{} // group -> last exploration dial
-	events    int64
+	mu         sync.Mutex
+	ring       = make([]Event, 0, ringSize)
+	kicks      = make([]KickAudit, 0, 128)
+	nodes      = map[string]*nodeAgg{}
+	sites      = map[string]siteMem{}
+	exploreAt  = map[string]time.Time{} // group -> last exploration dial
+	recentPick = map[string]pickMem{}   // group+site -> first pick in align window
+	events     int64
 )
 
 func key(group, node string) string      { return group + "\x00" + node }
@@ -413,6 +434,15 @@ func Record(e Event) bool {
 	if !enabled.Load() {
 		return e.Failed
 	}
+	// n: browser pre-connection closed with zero bytes both ways is
+	// neutral (Surge pre-connection guard): not a failure, not a success,
+	// no connection/sample pollution, not even an audit ring entry (they
+	// are frequent). Established-then-empty is flagged by the caller via
+	// Preconnect; a non-failed 0/0 event is the same thing. Dial failures
+	// (Failed, no Preconnect flag) still count as real failures.
+	if e.Preconnect || (e.UploadBytes == 0 && e.DownloadBytes == 0 && !e.Failed) {
+		return false
+	}
 	// A normal close after bytes were downloaded (e.g. WS close 1000 at the
 	// end of a video segment) is not a failure: do not count it, cool the
 	// node down, or drop its site pins.
@@ -490,6 +520,12 @@ func Record(e Event) bool {
 	if e.FirstByteMs > 0 && e.DownloadBytes > 0 {
 		a.firstByte = appendSample(a.firstByte, float64(e.FirstByteMs))
 	}
+	// n: burst sample only from connections that actually delivered the
+	// full 512KB without failing; long-tail trickle connections that
+	// never cross the threshold contribute nothing (by design).
+	if e.BurstMs > 0 && e.DownloadBytes >= BurstBytes && !e.Failed {
+		a.burst = appendSample(a.burst, float64(e.BurstMs))
+	}
 	if e.DurationMs > 500 && e.DownloadBytes > 0 {
 		mbps := float64(e.DownloadBytes) * 8 / (float64(e.DurationMs) / 1000) / 1e6
 		a.throughput = appendSample(a.throughput, mbps)
@@ -548,6 +584,12 @@ func SiteKeys(host, asn string) []string {
 	}
 	keys := []string{}
 	if host != "" {
+		// n: cross-domain ecosystems (Google/Microsoft/OpenAI, as in
+		// Surge) are one logical site; the eco key comes first so page,
+		// media and auth domains share one pin instead of forking exits.
+		if eco := EcosystemOf(host); eco != "" {
+			keys = append(keys, "eco:"+eco)
+		}
 		keys = append(keys, "host:"+host)
 		parts := strings.Split(host, ".")
 		if len(parts) > 2 {
@@ -566,6 +608,91 @@ func SiteKeys(host, asn string) []string {
 		keys = append(keys, "asn:"+asn)
 	}
 	return keys
+}
+
+// EcosystemOf returns the cross-domain ecosystem a host belongs to
+// ("google", "microsoft", "openai") or "". Generic public-service
+// groupings (same idea as Surge Smart 3.0): a service spanning several
+// registered domains must leave through one exit, or media/auth breaks.
+// Matching is registrable-domain based, so google.evil.example and
+// evilgoogle.example do not match.
+func EcosystemOf(host string) string {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if host == "" {
+		return ""
+	}
+	parts := strings.Split(host, ".")
+	reg := "" // registrable label, e.g. "google" in www.google.co.uk
+	if len(parts) >= 2 {
+		reg = parts[len(parts)-2]
+		if len(parts) >= 3 {
+			second := parts[len(parts)-2] + "." + parts[len(parts)-1]
+			switch second {
+			case "co.uk", "org.uk", "com.cn", "net.cn", "org.cn", "com.tw", "com.hk", "co.jp", "com.au", "com.br":
+				reg = parts[len(parts)-3]
+			}
+		}
+	}
+	switch reg {
+	case "google", "gstatic", "googleapis", "recaptcha", "youtube", "googlevideo":
+		return "google"
+	case "microsoft", "microsoftonline", "live", "outlook", "office", "sharepoint":
+		return "microsoft"
+	case "chatgpt", "openai", "oaistatic", "oaiusercontent":
+		return "openai"
+	}
+	return ""
+}
+
+// AlignPick keeps concurrent connections to a new site on one exit: the
+// first pick for a site is remembered for alignWindow (500ms); another
+// connection to the same site inside the window is aligned to that node
+// when it is among names. The window is fixed from the first pick (hits
+// do not extend it), so this only merges the initial burst, never pins.
+func AlignPick(group, host, incumbent string, names []string) string {
+	if !enabled.Load() || host == "" || incumbent == "" {
+		return ""
+	}
+	site := ""
+	if eco := EcosystemOf(host); eco != "" {
+		site = "eco:" + eco
+	} else if ks := SiteKeys(host, ""); len(ks) > 0 {
+		site = ks[len(ks)-1] // suffix: when present, else host:
+	}
+	if site == "" {
+		return ""
+	}
+	now := time.Now()
+	mu.Lock()
+	defer mu.Unlock()
+	mk := siteMapKey(group, site)
+	if old, ok := recentPick[mk]; ok && now.Sub(old.at) < alignWindow {
+		if old.node == incumbent {
+			return ""
+		}
+		for _, n := range names {
+			if n == old.node && !now.Before(cooldownOfLocked(group, old.node)) {
+				return old.node
+			}
+		}
+		return ""
+	}
+	if len(recentPick) >= recentPickCap {
+		for k, v := range recentPick {
+			if now.Sub(v.at) >= alignWindow {
+				delete(recentPick, k)
+			}
+		}
+	}
+	recentPick[mk] = pickMem{node: incumbent, at: now}
+	return ""
+}
+
+func cooldownOfLocked(group, node string) time.Time {
+	if a := nodes[key(group, node)]; a != nil {
+		return a.cooldownUntil
+	}
+	return time.Time{}
 }
 
 func appendSample(s []float64, v float64) []float64 {
@@ -612,6 +739,7 @@ type ScoreInput struct {
 	LatencyMs         int64 // first-byte EMA from Smart stats
 	LossRate          float64
 	Failed            bool
+	Neutral           bool // pre-connection: return BaseWeight untouched
 }
 
 // siteScaleFor weights site memory by key specificity, by prefix not by
@@ -619,6 +747,8 @@ type ScoreInput struct {
 // and must still get 0.5, not 0.7).
 func siteScaleFor(sk string) float64 {
 	switch {
+	case strings.HasPrefix(sk, "eco:"):
+		return 0.85
 	case strings.HasPrefix(sk, "host:"):
 		return 1.0
 	case strings.HasPrefix(sk, "suffix:"):
@@ -631,13 +761,14 @@ func siteScaleFor(sk string) float64 {
 // AdjustWeight blends the stock weight with the explainable smartselect
 // formula. When disabled it returns BaseWeight unchanged (one-key rollback).
 func AdjustWeight(in ScoreInput) float64 {
-	if !enabled.Load() {
+	if !enabled.Load() || in.Neutral {
 		return in.BaseWeight
 	}
 	now := time.Now()
 	mu.Lock()
 	a := nodes[key(in.Group, in.Node)]
-	var fbMed, jit, peak, decayedFailRate float64
+	var fbMed, jit, peak, decayedFailRate, burstMed float64
+	var burstSamples int
 	var peakAt, cooldownUntil time.Time
 	var stalls int64
 	if a != nil {
@@ -646,6 +777,10 @@ func AdjustWeight(in ScoreInput) float64 {
 			decayedFailRate = a.failures / a.connections
 		}
 		fbMed = median(a.firstByte)
+		if len(a.burst) >= burstMinSamples {
+			burstMed = median(a.burst)
+			burstSamples = len(a.burst)
+		}
 		jit = jitterMs(a.firstByte)
 		peak, peakAt, cooldownUntil, stalls = a.peakDownMbps, a.peakAt, a.cooldownUntil, a.stalls
 	}
@@ -679,7 +814,16 @@ func AdjustWeight(in ScoreInput) float64 {
 	// fails connections without retransmits still pays.
 	lossRate := math.Max(in.LossRate, decayedFailRate)
 	lossPenalty := lossRate * LossPenaltyMs() * 100
-	eff := lat + jitterPenalty + lossPenalty
+	// n: burst penalty. BurstMs includes the first-byte wait, so only the
+	// incremental transfer time beyond first byte counts (no double
+	// penalty with lat), at quarter weight capped at burstPenaltyCap:
+	// a node answering in 100ms but needing 2s for 512KB pays
+	// min(1900,1200)*0.25 = 300ms; a 100ms/300ms node pays 50ms.
+	burstPenalty := 0.0
+	if burstSamples >= burstMinSamples && burstMed > lat {
+		burstPenalty = math.Min(burstMed-lat, burstPenaltyCap*4) * 0.25
+	}
+	eff := lat + jitterPenalty + lossPenalty + burstPenalty
 	// k: scale 1500->800 and share 0.3->0.4. 168 vs 425ms weight gap
 	// 0.042->0.089, 80 vs 232ms 0.027->0.063: fast nodes can outrun base
 	// inertia, while upstream EMA + site bonus still damp ping-pong.
@@ -893,6 +1037,8 @@ type NodeMetrics struct {
 	FailureRate       float64   `json:"failureRate"`
 	Stalls            int64     `json:"stalls"`
 	FirstByteMedMs    float64   `json:"firstByteMedianMs"`
+	BurstMedMs        float64   `json:"burstMedianMs"`
+	BurstSamples      int       `json:"burstSamples"`
 	JitterMs          float64   `json:"jitterMs"`
 	ThroughputMedMbps float64   `json:"throughputMedianMbps"`
 	PeakDownMbps      float64   `json:"peakDownMbps"`
@@ -914,7 +1060,8 @@ func Metrics() map[string]any {
 		out = append(out, NodeMetrics{
 			Group: a.group, Node: a.node, Connections: int64(math.Round(a.connections)),
 			Failures: int64(math.Round(a.failures)), FailureRate: fr, Stalls: a.stalls,
-			FirstByteMedMs: median(a.firstByte), JitterMs: jitterMs(a.firstByte),
+			FirstByteMedMs: median(a.firstByte), BurstMedMs: median(a.burst),
+			BurstSamples: len(a.burst), JitterMs: jitterMs(a.firstByte),
 			ThroughputMedMbps: median(a.throughput), PeakDownMbps: a.peakDownMbps,
 			InCooldown: now.Before(a.cooldownUntil), LastSeen: a.lastSeen,
 		})
@@ -979,6 +1126,7 @@ func Reset() {
 	ring, kicks = ring[:0], kicks[:0]
 	nodes, sites = map[string]*nodeAgg{}, map[string]siteMem{}
 	exploreAt = map[string]time.Time{}
+	recentPick = map[string]pickMem{}
 	events = 0
 	retries.Store(0)
 	retrySuccess.Store(0)

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
+	"github.com/metacubex/mihomo/common/buf"
 	"github.com/metacubex/mihomo/common/callback"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/singleflight"
@@ -368,7 +369,7 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 				finalErr = err
 				smartselect.NoteDialError(s.Name(), proxy.Name(), err.Error())
 				s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
-				go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err)
+				go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err, 0, false)
 				continue
 			}
 
@@ -465,7 +466,7 @@ func (s *Smart) singleDialContext(ctx context.Context, proxy C.Proxy, metadata *
 			// synchronous cooldown so the next selection skips this node at once
 			smartselect.NoteDialError(s.Name(), proxy.Name(), err.Error())
 			// metadata may be re-written by a later retry's selectProxies.
-			go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err)
+			go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err, 0, false)
 		}
 		return nil, connectTime, err
 	}
@@ -594,6 +595,82 @@ func (s *Smart) SupportUDP() bool {
 	return !s.disableUDP
 }
 
+// smartselect n: burst observer. Counts cumulative download with a
+// lock-free atomic; the first read crossing BurstBytes (512KB) stamps
+// burstMs (ms since wrap). After the stamp the wrapper is replaceable
+// again so the copy engine can peel it for the splice fast path.
+type burstConn struct {
+	C.Conn
+	start   time.Time
+	down    atomic.Int64
+	burstMs *atomic.Int64
+}
+
+func (c *burstConn) observe(n int) {
+	if n <= 0 || c.burstMs.Load() != 0 {
+		return
+	}
+	if c.down.Add(int64(n)) >= smartselect.BurstBytes {
+		c.burstMs.CompareAndSwap(0, time.Since(c.start).Milliseconds())
+	}
+}
+
+func (c *burstConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	c.observe(n)
+	return n, err
+}
+
+func (c *burstConn) ReadBuffer(buffer *buf.Buffer) error {
+	err := c.Conn.ReadBuffer(buffer)
+	c.observe(buffer.Len())
+	return err
+}
+
+func (c *burstConn) Upstream() any { return c.Conn }
+
+func (c *burstConn) WriterReplaceable() bool { return true }
+
+func (c *burstConn) ReaderReplaceable() bool { return c.burstMs.Load() != 0 }
+
+func (c *burstConn) ReaderPossiblyReplaceable() bool { return c.burstMs.Load() == 0 }
+
+var _ N.ExtendedConn = (*burstConn)(nil)
+
+type burstPacketConn struct {
+	C.PacketConn
+	start   time.Time
+	down    atomic.Int64
+	burstMs *atomic.Int64
+}
+
+func (c *burstPacketConn) observe(n int) {
+	if n <= 0 || c.burstMs.Load() != 0 {
+		return
+	}
+	if c.down.Add(int64(n)) >= smartselect.BurstBytes {
+		c.burstMs.CompareAndSwap(0, time.Since(c.start).Milliseconds())
+	}
+}
+
+func (c *burstPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	n, addr, err := c.PacketConn.ReadFrom(b)
+	c.observe(n)
+	return n, addr, err
+}
+
+func (c *burstPacketConn) WaitReadFrom() ([]byte, func(), net.Addr, error) {
+	data, put, addr, err := c.PacketConn.WaitReadFrom()
+	c.observe(len(data))
+	return data, put, addr, err
+}
+
+func (c *burstPacketConn) Upstream() any { return c.PacketConn }
+
+func (c *burstPacketConn) ReaderReplaceable() bool { return c.burstMs.Load() != 0 }
+
+func (c *burstPacketConn) WriterReplaceable() bool { return true }
+
 func (s *Smart) WrapConnWithMetric(c C.Conn, proxy C.Proxy, metadata *C.Metadata, connectTime int64) C.Conn {
 	s.exitWatch.EnsureLoaded(proxy.Name())
 	if region, asn := s.exitWatch.Label(metadata.WildcardTarget, proxy.Name()); region != "" || asn != "" {
@@ -608,6 +685,7 @@ func (s *Smart) WrapConnWithMetric(c C.Conn, proxy C.Proxy, metadata *C.Metadata
 
 	var firstReadErr atomic.TypedValue[error]
 	var firstReadLatency atomic.Int64
+	var burstMs atomic.Int64
 	var observedReadErr atomic.TypedValue[error]
 	var observedWriteErr atomic.TypedValue[error]
 
@@ -632,10 +710,11 @@ func (s *Smart) WrapConnWithMetric(c C.Conn, proxy C.Proxy, metadata *C.Metadata
 		}
 	})
 
+	c = &burstConn{Conn: c, start: start, burstMs: &burstMs}
 	wrapped := s.registerClosureMetricsCallback(
 		c, proxy, metadata, connectTime,
 		&firstReadLatency, &firstReadErr,
-		&observedReadErr, &observedWriteErr,
+		&observedReadErr, &observedWriteErr, &burstMs,
 	)
 	if smartselect.KickEnabled() {
 		var closed atomic.Bool
@@ -656,6 +735,7 @@ func (s *Smart) WrapPacketConnWithMetric(pc C.PacketConn, proxy C.Proxy, metadat
 	pc.AppendToChains(s)
 
 	var udpLatency atomic.Int64
+	var burstMs atomic.Int64
 	var observedReadErr atomic.TypedValue[error]
 	var observedWriteErr atomic.TypedValue[error]
 
@@ -663,8 +743,9 @@ func (s *Smart) WrapPacketConnWithMetric(pc C.PacketConn, proxy C.Proxy, metadat
 	pc = callback.NewFirstReadCallBackPacketConn(pc, func(latency int64) {
 		udpLatency.Store(latency)
 	})
+	pc = &burstPacketConn{PacketConn: pc, start: time.Now(), burstMs: &burstMs}
 
-	return s.registerPacketClosureMetricsCallback(pc, proxy, metadata, connectTime, &udpLatency, &observedReadErr, &observedWriteErr)
+	return s.registerPacketClosureMetricsCallback(pc, proxy, metadata, connectTime, &udpLatency, &observedReadErr, &observedWriteErr, &burstMs)
 }
 
 func (s *Smart) Set(name string) error {
@@ -1119,6 +1200,23 @@ func (s *Smart) selectProxies(metadata *C.Metadata, proxies []C.Proxy) ([]C.Prox
 			}
 		}
 	}
+	// smartselect n: concurrent connections to a new site inside 500ms
+	// reuse the first pick's exit (page/media/auth must not fork).
+	if len(filtered) > 0 && s.selected == "" && metadata.Host != "" {
+		names := make([]string, len(filtered))
+		for i, p := range filtered {
+			names[i] = p.Name()
+		}
+		if pick := smartselect.AlignPick(s.Name(), metadata.Host, filtered[0].Name(), names); pick != "" {
+			for i, p := range filtered {
+				if p.Name() == pick {
+					copy(filtered[1:i+1], filtered[0:i])
+					filtered[0] = p
+					break
+				}
+			}
+		}
+	}
 	return filtered, pinned, pinned && softSkipped
 }
 
@@ -1531,6 +1629,7 @@ func testUrlHostOf(raw string) string {
 func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	connectTime, latency, uploadTotal, downloadTotal, maxUploadRate, maxDownloadRate,
 	connectionDuration int64, tcpStats, windowStats *tcpstats.Stats, err error,
+	burstMs int64, preconnect bool,
 ) {
 	if proxy.Type() == C.Compatible || proxy.Type() == C.Reject || proxy.Type() == C.Pass || proxy.Type() == C.RejectDrop {
 		return
@@ -1700,7 +1799,8 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	realFailed := smartselect.Record(smartselect.Event{
 		Group: s.Name(), Node: proxyName, Host: metadata.Host, ASN: asnOf(metadata),
 		Network: metadata.NetWork.String(), ConnectMs: connectTime,
-		FirstByteMs: latency, UploadBytes: uploadTotal, DownloadBytes: downloadTotal,
+		FirstByteMs: latency, BurstMs: burstMs, Preconnect: preconnect,
+		UploadBytes: uploadTotal, DownloadBytes: downloadTotal,
 		PeakDownMbps: float64(maxDownloadRate) * 8 / 1e6,
 		DurationMs:   connectionDuration, LossRate: emaLossRate,
 		Failed: err != nil, Error: errString(err),
@@ -1708,7 +1808,7 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	calculatedWeight = smartselect.AdjustWeight(smartselect.ScoreInput{
 		Group: s.Name(), Node: proxyName, Host: metadata.Host, ASN: asnOf(metadata),
 		BaseWeight: calculatedWeight, ConnectMs: connectTime,
-		LatencyMs: latency, LossRate: emaLossRate, Failed: realFailed,
+		LatencyMs: latency, LossRate: emaLossRate, Failed: realFailed, Neutral: preconnect,
 	})
 
 	// a pinned group and a force-closed connection never reach the host checks, so their
@@ -1857,7 +1957,7 @@ func (s *Smart) watchStall(c C.Conn, proxy C.Proxy, metadata *C.Metadata, closed
 	}
 }
 
-func (s *Smart) registerClosureMetricsCallback(c C.Conn, proxy C.Proxy, metadata *C.Metadata, connectTime int64, firstReadLatency *atomic.Int64, firstReadErr *atomic.TypedValue[error], observedReadErr *atomic.TypedValue[error], observedWriteErr *atomic.TypedValue[error]) C.Conn {
+func (s *Smart) registerClosureMetricsCallback(c C.Conn, proxy C.Proxy, metadata *C.Metadata, connectTime int64, firstReadLatency *atomic.Int64, firstReadErr *atomic.TypedValue[error], observedReadErr *atomic.TypedValue[error], observedWriteErr *atomic.TypedValue[error], burstMs *atomic.Int64) C.Conn {
 	return callback.NewCloseCallbackConn(c, func() {
 		tracker := statistic.DefaultManager.Get(metadata.UUID)
 		if tracker != nil {
@@ -1899,13 +1999,15 @@ func (s *Smart) registerClosureMetricsCallback(c C.Conn, proxy C.Proxy, metadata
 				closeErr = nil
 			}
 
-			go s.recordConnectionStats(metadata, proxy, connectTime, latency, uploadTotal, downloadTotal, maxUploadRate, maxDownloadRate, connectionDuration, tcpStats, windowStats, closeErr)
+			// established but zero bytes both ways = browser pre-connection
+			preconnect := uploadTotal == 0 && downloadTotal == 0
+			go s.recordConnectionStats(metadata, proxy, connectTime, latency, uploadTotal, downloadTotal, maxUploadRate, maxDownloadRate, connectionDuration, tcpStats, windowStats, closeErr, burstMs.Load(), preconnect)
 			return
 		}
 	})
 }
 
-func (s *Smart) registerPacketClosureMetricsCallback(pc C.PacketConn, proxy C.Proxy, metadata *C.Metadata, connectTime int64, udpLatency *atomic.Int64, observedReadErr *atomic.TypedValue[error], observedWriteErr *atomic.TypedValue[error]) C.PacketConn {
+func (s *Smart) registerPacketClosureMetricsCallback(pc C.PacketConn, proxy C.Proxy, metadata *C.Metadata, connectTime int64, udpLatency *atomic.Int64, observedReadErr *atomic.TypedValue[error], observedWriteErr *atomic.TypedValue[error], burstMs *atomic.Int64) C.PacketConn {
 	return callback.NewCloseCallbackPacketConn(pc, func() {
 		tracker := statistic.DefaultManager.Get(metadata.UUID)
 		if tracker != nil {
@@ -1925,8 +2027,9 @@ func (s *Smart) registerPacketClosureMetricsCallback(pc C.PacketConn, proxy C.Pr
 				closeErr = nil
 			}
 
+			preconnect := uploadTotal == 0 && downloadTotal == 0
 			go s.recordConnectionStats(metadata, proxy, connectTime, udpLatency.Load(),
-				uploadTotal, downloadTotal, maxUploadRate, maxDownloadRate, connectionDuration, nil, nil, closeErr)
+				uploadTotal, downloadTotal, maxUploadRate, maxDownloadRate, connectionDuration, nil, nil, closeErr, burstMs.Load(), preconnect)
 			return
 		}
 	})

@@ -55,6 +55,7 @@ type persistedNode struct {
 	Group         string    `json:"group"`
 	Node          string    `json:"node"`
 	FirstByte     []float64 `json:"firstByte,omitempty"`
+	Burst         []float64 `json:"burst,omitempty"`
 	PeakDownMbps  float64   `json:"peakDownMbps,omitempty"`
 	PeakAt        time.Time `json:"peakAt,omitempty"`
 	Successes     int64     `json:"successes,omitempty"`
@@ -137,9 +138,14 @@ func loadState() {
 		if len(fb) > persistSampleCap {
 			fb = fb[len(fb)-persistSampleCap:]
 		}
+		bu := pn.Burst
+		if len(bu) > persistSampleCap {
+			bu = bu[len(bu)-persistSampleCap:]
+		}
 		a := &nodeAgg{
 			group: pn.Group, node: pn.Node,
 			firstByte:    append([]float64(nil), fb...),
+			burst:        append([]float64(nil), bu...),
 			peakDownMbps: pn.PeakDownMbps, peakAt: pn.PeakAt,
 			successes: pn.Successes, lastSeen: pn.LastSeen,
 			connections: pn.Connections, failures: pn.Failures,
@@ -175,6 +181,9 @@ func pruneNodesLocked(now time.Time) {
 		}
 		if len(a.throughput) > sampleCap {
 			a.throughput = a.throughput[len(a.throughput)-sampleCap:]
+		}
+		if len(a.burst) > sampleCap {
+			a.burst = a.burst[len(a.burst)-sampleCap:]
 		}
 	}
 	if len(nodes) <= nodeCap {
@@ -215,9 +224,14 @@ func Flush() error {
 		if len(fb) > persistSampleCap {
 			fb = fb[len(fb)-persistSampleCap:]
 		}
+		bu := a.burst
+		if len(bu) > persistSampleCap {
+			bu = bu[len(bu)-persistSampleCap:]
+		}
 		pn := persistedNode{
 			Group: a.group, Node: a.node,
 			FirstByte:    append([]float64(nil), fb...),
+			Burst:        append([]float64(nil), bu...),
 			PeakDownMbps: a.peakDownMbps, PeakAt: a.peakAt,
 			Successes: a.successes, LastSeen: a.lastSeen,
 			Connections: a.connections, Failures: a.failures,
