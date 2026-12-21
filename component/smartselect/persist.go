@@ -138,7 +138,14 @@ func loadState() {
 		if len(fb) > persistSampleCap {
 			fb = fb[len(fb)-persistSampleCap:]
 		}
-		bu := pn.Burst
+		// o: drop dirty burst samples beyond the sampling window
+		// (idle long connections recorded before the cap existed).
+		bu := make([]float64, 0, len(pn.Burst))
+		for _, v := range pn.Burst {
+			if v > 0 && v <= BurstWindowMs {
+				bu = append(bu, v)
+			}
+		}
 		if len(bu) > persistSampleCap {
 			bu = bu[len(bu)-persistSampleCap:]
 		}

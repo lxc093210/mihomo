@@ -1,6 +1,8 @@
 package smartselect
 
 import (
+	"encoding/json"
+	"os"
 	"testing"
 	"time"
 )
@@ -797,5 +799,50 @@ func TestNVersionSurgeAlign(t *testing.T) {
 	}
 	if got := AlignPick("G", "rr1.googlevideo.com", "node-b", []string{"node-b"}); got != "" {
 		t.Fatalf("align to absent node %q", got)
+	}
+}
+
+// o: burst window cap - idle long connections trickling to 512KB must
+// not be sampled as slow delivery; dirty persisted samples filtered.
+func TestOVersionBurstWindow(t *testing.T) {
+	Reset()
+	Configure(true, false, true, 8, 0)
+	// normal burst sampled
+	Record(Event{Group: "G", Node: "node-a", Host: "a.example", FirstByteMs: 100, BurstMs: 300, UploadBytes: 100, DownloadBytes: BurstBytes})
+	// trickle bursts beyond window / sentinel: not sampled
+	for _, ms := range []int64{24838, 39003, 1245381, -1, BurstWindowMs + 1} {
+		Record(Event{Group: "G", Node: "node-a", Host: "a.example", FirstByteMs: 100, BurstMs: ms, UploadBytes: 100, DownloadBytes: BurstBytes})
+	}
+	// exactly at window edge sampled
+	Record(Event{Group: "G", Node: "node-a", Host: "a.example", FirstByteMs: 100, BurstMs: BurstWindowMs, UploadBytes: 100, DownloadBytes: BurstBytes})
+	for _, n := range Metrics()["nodes"].([]NodeMetrics) {
+		if n.Node == "node-a" && n.BurstSamples != 2 {
+			t.Fatalf("burst samples=%d want 2 (300 + window edge)", n.BurstSamples)
+		}
+	}
+	// dirty persisted burst samples filtered on load
+	Reset()
+	resetPersistForTest()
+	path := t.TempDir() + "/smartselect_state.json"
+	SetPersistPath(path)
+	defer SetPersistPath("")
+	now := time.Now()
+	st := persistedState{Nodes: []persistedNode{{
+		Group: "G", Node: "node-b", FirstByte: []float64{100},
+		Burst:     []float64{300, 39003, 1245381, -1, 0, 500},
+		Successes: 3, LastSeen: now,
+	}}}
+	data, err := json.Marshal(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loadState()
+	for _, n := range Metrics()["nodes"].([]NodeMetrics) {
+		if n.Node == "node-b" && (n.BurstSamples != 2 || n.BurstMedMs != 400) {
+			t.Fatalf("loaded burst samples=%d med=%v want 2/400", n.BurstSamples, n.BurstMedMs)
+		}
 	}
 }

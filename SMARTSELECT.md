@@ -14,7 +14,7 @@ Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支�
 - 抖动惩罚封顶 20ms；丢包惩罚默认 1% ≈ +12.8ms，可配 `smartselect-loss-penalty-ms`（Surge 约 50，默认不改）。k 版起衰减真实失败率（connections>=3）与上游重传率取 max 一并进惩罚；延迟因子 Exp(-eff/800) 占权重 0.4。
 - 冷却期禁止带宽加分抵扣；被动带宽加分收窄并带时间衰减。
 - 站点记忆：精确域名、域名后缀、ASN（prefer-asn 开时）三级记忆好用节点并加分（权重 1/0.7/0.5），慢传输同站自比免责；节点失败时三级 pin 一并删除。n 版起 Google/Microsoft/OpenAI 跨域名生态归同一逻辑站点（eco 键优先、权重 0.85），新站点 500ms 内并发连接复用同一首选出口。
-- 首 512KB 突发耗时评分（n 版，对齐 Surge First-MB）：数据路径 atomic 累计下行、首次跨 512KB 记时间戳，连接结束随 Record 上报，每节点中位数（>=3 样本）参与评分；只罚超出首字节的增量传输时间（四分之一权重、上限 300ms 有效延迟），不与首字节双重惩罚。浏览器预连接空关（0 字节）中性忽略。
+- 首 512KB 突发耗时评分（n 版，对齐 Surge First-MB）：数据路径 atomic 累计下行、首次跨 512KB 记时间戳，连接结束随 Record 上报，每节点中位数（>=3 样本）参与评分；只罚超出首字节的增量传输时间（四分之一权重、上限 300ms 有效延迟），不与首字节双重惩罚。浏览器预连接空关（0 字节）中性忽略。o 版起突发采样加 10s 窗口上限：空闲长连接慢滴满 512KB 不采样（observe 超窗置哨兵 -1 并剥离 wrapper 恢复 splice），Record 与 state 加载双重过滤 >10s 脏样本。
 - 不依赖 LightGBM（`uselightgbm: false`），评分可解释、可审计。
 - 一键回滚：配置 `smartselect-disable: true` 回到上游原行为。
 - 慢赢家让位 + 轻探索（m 版）：赢家真实首字节中位劣于同组最佳已采样节点超过相对阈值 max(组容差, 快节点中位 50%) 且持续 5 次成功记录（100% 通用相对指标，无节点名/地区/协议特化），主动释放 unwrap pin 并清站点记忆（每节点 10 分钟至多一次防乒乓）；选路时已采样快节点直接前置。低样本（<3 次成功）且探针延迟按同一相对阈值明显更低的新节点每组每 3 分钟至多放行 1 条真实连接探索采集样本（通用 epsilon-greedy 低频），避免新节点永不入选。
@@ -55,6 +55,11 @@ Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支�
 5. 选节点问题不许以「关 Smart 覆写」代替修内核。
 
 ## 更新日志
+
+### lingxi-20261221o（2026-12-21，burst 窗口上限）
+- 问题（n 版 2047 条实测）：空闲长连接（Telegram/WebSocket/HTTP2 keep-alive）挂着慢慢滴满 512KB，把空闲时长记成 burstMs——洛杉矶抗抖 1245381ms（20.7 分钟）、三毛香港-2 39003ms、新加坡-2 27513ms、日本-1 24838ms。凑满 3 条即误判拉流极慢吃满 300ms 惩罚。
+- 改法（100% 通用）：`BurstWindowMs=10000`。①burstConn/burstPacketConn.observe 超过 10s 未跨 512KB 置哨兵 -1 放弃采样，ReaderReplaceable 立刻 true 剥离 wrapper 恢复 splice 快路径（顺带修同毫秒跨阈值 stamp=0 剥不掉）；②Record 仅 `0<BurstMs<=10000` 写 burst 样本；③loadState 过滤 >10000ms 历史脏样本。
+- 验证：新增单测 TestOVersionBurstWindow（慢滴/哨兵/超窗不采样、窗口边缘采样、脏 state 加载过滤）+ TestBurstConnWindowAbandon（TCP/UDP 超窗哨兵可剥离、正常突发正常打戳）；`go test ./component/smartselect/... ./adapter/outboundgroup/...` 全过，vet 三包通过。部署 core/clash_meta 重启，`/version`=`lingxi-20261221o`（-v 含 smart），metrics 脏 burst 已清（31 节点仅 4 个有样本、中位最高 2707ms），chatgpt 200、gstatic 204，kick 关，机上无备份/tmp 残留。
 
 ### lingxi-20261221n（2026-12-21，内核改名灵犀）
 - 用户定名「灵犀」，版本串由 `alpha-smartselect-20261221n` 改为 `lingxi-20261221n`（ldflags 注入 constant.Version），后续版本沿用 `lingxi-日期+字母`。纯改名，不改任何逻辑；包名 smartselect、API 路径 /smartselect/*、配置键 smartselect-* 保留不变。注意：OpenClash Smart 模式启动时校验 `$CLASH -v | grep smart`，版本串不含 smart 会误判未装 Smart 内核并自动下载官方版覆盖——编译时须同时 ldflags 注入 `constant.BuildTime=smart` 让 `-v` 输出含 smart（/version 仍为 lingxi 串），首装即踩此坑被官方 alpha-smart 覆盖、补注入后恢复。

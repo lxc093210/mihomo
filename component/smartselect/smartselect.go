@@ -144,7 +144,11 @@ const (
 	exploreInterval    = 3 * time.Minute
 	exploreMinSamples  = 3
 	// n: burst (first-512KB) scoring + new-site concurrent alignment.
-	BurstBytes      = 512 * 1024
+	BurstBytes = 512 * 1024
+	// o: burst sampling window cap. Idle long connections (chat/WS/HTTP2
+	// keep-alive) trickling to 512KB over seconds-to-minutes must not be
+	// scored as slow delivery; samples beyond the window are discarded.
+	BurstWindowMs   = 10000
 	burstMinSamples = 3
 	burstPenaltyCap = 300.0 // ms of effective-delay penalty at most
 	alignWindow     = 500 * time.Millisecond
@@ -523,7 +527,9 @@ func Record(e Event) bool {
 	// n: burst sample only from connections that actually delivered the
 	// full 512KB without failing; long-tail trickle connections that
 	// never cross the threshold contribute nothing (by design).
-	if e.BurstMs > 0 && e.DownloadBytes >= BurstBytes && !e.Failed {
+	// o: also cap at BurstWindowMs so idle long connections that slowly
+	// drip to 512KB (or a -1 abandoned sentinel) never pollute scoring.
+	if e.BurstMs > 0 && e.BurstMs <= BurstWindowMs && e.DownloadBytes >= BurstBytes && !e.Failed {
 		a.burst = appendSample(a.burst, float64(e.BurstMs))
 	}
 	if e.DurationMs > 500 && e.DownloadBytes > 0 {

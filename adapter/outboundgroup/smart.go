@@ -610,8 +610,21 @@ func (c *burstConn) observe(n int) {
 	if n <= 0 || c.burstMs.Load() != 0 {
 		return
 	}
+	elapsed := time.Since(c.start).Milliseconds()
+	if elapsed > smartselect.BurstWindowMs {
+		// o: window expired before crossing 512KB (idle long
+		// connection trickling): abandon sampling with sentinel -1.
+		// ReaderReplaceable turns true so the wrapper peels off and
+		// the splice fast path resumes.
+		c.burstMs.CompareAndSwap(0, -1)
+		return
+	}
 	if c.down.Add(int64(n)) >= smartselect.BurstBytes {
-		c.burstMs.CompareAndSwap(0, time.Since(c.start).Milliseconds())
+		stamp := elapsed
+		if stamp < 1 {
+			stamp = 1
+		}
+		c.burstMs.CompareAndSwap(0, stamp)
 	}
 }
 
@@ -648,8 +661,21 @@ func (c *burstPacketConn) observe(n int) {
 	if n <= 0 || c.burstMs.Load() != 0 {
 		return
 	}
+	elapsed := time.Since(c.start).Milliseconds()
+	if elapsed > smartselect.BurstWindowMs {
+		// o: window expired before crossing 512KB (idle long
+		// connection trickling): abandon sampling with sentinel -1.
+		// ReaderReplaceable turns true so the wrapper peels off and
+		// the splice fast path resumes.
+		c.burstMs.CompareAndSwap(0, -1)
+		return
+	}
 	if c.down.Add(int64(n)) >= smartselect.BurstBytes {
-		c.burstMs.CompareAndSwap(0, time.Since(c.start).Milliseconds())
+		stamp := elapsed
+		if stamp < 1 {
+			stamp = 1
+		}
+		c.burstMs.CompareAndSwap(0, stamp)
 	}
 }
 
