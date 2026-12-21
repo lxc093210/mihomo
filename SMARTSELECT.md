@@ -16,7 +16,7 @@ Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支�
 - 站点记忆：精确域名、域名后缀、ASN（prefer-asn 开时）三级记忆好用节点并加分（权重 1/0.7/0.5），慢传输同站自比免责；节点失败时三级 pin 一并删除。
 - 不依赖 LightGBM（`uselightgbm: false`），评分可解释、可审计。
 - 一键回滚：配置 `smartselect-disable: true` 回到上游原行为。
-- 慢赢家让位 + 轻探索（m 版）：赢家真实首字节中位劣于同组最佳已采样节点 >150ms 且持续 5 次成功记录，主动释放 unwrap pin 并清站点记忆（每节点 10 分钟至多一次防乒乓）；选路时已采样快节点直接前置。低样本（<3 次成功）且探针延迟明显更低的新节点每组每 3 分钟至多放行 1 条真实连接探索采集样本，避免新节点永不入选。
+- 慢赢家让位 + 轻探索（m 版）：赢家真实首字节中位劣于同组最佳已采样节点超过相对阈值 max(组容差, 快节点中位 50%) 且持续 5 次成功记录（100% 通用相对指标，无节点名/地区/协议特化），主动释放 unwrap pin 并清站点记忆（每节点 10 分钟至多一次防乒乓）；选路时已采样快节点直接前置。低样本（<3 次成功）且探针延迟按同一相对阈值明显更低的新节点每组每 3 分钟至多放行 1 条真实连接探索采集样本（通用 epsilon-greedy 低频），避免新节点永不入选。
 
 ### 3. 拨号失败硬冷却（b 版关键修复）
 - 拨号失败**同步**记冷却：立即 5 分钟，连续失败翻倍至 30 分钟，成功清零。下一次选择就跳过，不等异步统计。
@@ -57,8 +57,8 @@ Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支�
 
 ### alpha-smartselect-20261221m（2026-12-21，慢 pin 释放 + epsilon-greedy 轻探索）
 - 问题（l 版 2 小时实测，1649 条零失败）：旧赢家黏性过强。硅谷 HY2 真实首字节 434~436ms 吃 2196+ 条，Reality备 167ms 仅 18 条；洛杉矶 Reality 590ms 黏住 api.telegram.org 327 条，新节点 Portland HY2 探针 157ms 两小时 0 条；三毛凤凰城 272ms/抖动 153ms 93 条 vs 日本-4 95ms、新加坡-2 80ms。根因：adoptUnwrapWinner 每拨号重钉赢家、探针延迟≠真实首字节（硅谷 HY2 探针快真实慢）、新节点无样本无权重永不入选。
-- 改法（最小侵入，smartselect 包 + smart.go 两处钩子）：①`NoteSlowPin`：成功记录后若本节点中位（>=5 样本）劣于同组最佳已采样 peer（>=3 样本、未冷却）>150ms 持续 5 次，释放 unwrap pin + 清该节点站点记忆，每节点 10 分钟至多一次；②`FasterPeer`：selectProxies 选路时同条件快 peer 直接前置（光释放 pin 不够，存量权重仍把慢赢家排第一）；③`ExplorePick`：低样本（<3 成功）且探针已知、比现任真实中位低 >150ms（无中位时比现任探针低 >50ms）的节点，每组每 3 分钟至多 1 条真实连接探索；探索失败走正常硬冷却，已采样且慢的节点停止探索。kick 仍默认关，订阅/分流未动。
-- 验证：新增单测 `TestMVersionSlowPinAndExplore`（436 vs 167 形态：FasterPeer 前置、5 次持续才释放、10 分钟冷却挡二次释放、Portland 形态探索命中且限频、快现任不探索、采样慢节点停探索）；`go test ./component/smartselect/...` 全过，vet 三包通过。部署 core/clash_meta 重启，`/version`=`alpha-smartselect-20261221m`，metrics 正常 kick 关，chatgpt 200、gstatic 204，机上无备份/tmp 残留。流量倾斜判据：晚高峰看硅谷 Reality备/抗抖、三毛日本-4/新加坡-2 连接占比是否上升，Portland 是否从 0 条开始有样本，及有无乒乓（同组赢家频繁互换）。
+- 改法（最小侵入，smartselect 包 + smart.go 两处钩子）：①`NoteSlowPin`：成功记录后若本节点中位（>=5 样本）劣于同组最佳已采样 peer（>=3 样本、未冷却）超过相对阈值 max(组容差, peer 中位 50%) 持续 5 次（通用相对指标，严禁针对特定节点/地区/协议硬编码），释放 unwrap pin + 清该节点站点记忆，每节点 10 分钟至多一次；②`FasterPeer`：selectProxies 选路时同条件快 peer 直接前置（光释放 pin 不够，存量权重仍把慢赢家排第一）；③`ExplorePick`：低样本（<3 成功）且探针已知、比现任真实中位（无中位时比现任探针）低超过同一相对阈值的节点，每组每 3 分钟至多 1 条真实连接探索；探索失败走正常硬冷却，已采样且慢的节点停止探索。kick 仍默认关，订阅/分流未动。
+- 验证：新增单测 `TestMVersionSlowPinAndExplore`（通用节点名 node-a/b/c：FasterPeer 前置、5 次持续才释放、10 分钟冷却挡二次释放、探索命中且限频、快现任不探索、140 vs 80 容差内相对差不触发、采样慢节点停探索）；`go test ./component/smartselect/...` 全过，vet 三包通过。部署 core/clash_meta 重启，`/version`=`alpha-smartselect-20261221m`，metrics 正常 kick 关，chatgpt 200、gstatic 204，机上无备份/tmp 残留。流量倾斜判据：晚高峰看硅谷 Reality备/抗抖、三毛日本-4/新加坡-2 连接占比是否上升，Portland 是否从 0 条开始有样本，及有无乒乓（同组赢家频繁互换）。
 
 ### alpha-smartselect-20261221l（2026-12-21，smart.go 钩子两条修复）
 - 逐条核实属实。①高危：`recordConnectionStats` 给 `AdjustWeight` 传原始 `Failed: err != nil`、`DeleteUnwrapResult` 也以原始 err 为准，normalClose（dl>0 且 ws closed 1000/EOF）与 remoteTarget 虽在 Record 内过滤，权重仍被砍到 0.05、健康 pin 仍被误删。改 `Record()` 返回真实节点故障 bool（过滤后），AdjustWeight 的 Failed 与删 pin 都以返回值为准；disabled 时返回原始 Failed 保持上游行为。Record 唯一外部调用方即此钩子。②隐患：`watchStall` 仅 `StallKick(up,down)=up>0 && down==0`（零首字节停滞）才踢，已有下行的 Keep-Alive/HTTP2/WS 长连接空闲不误杀；kick 仍默认关。

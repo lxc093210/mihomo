@@ -1077,7 +1077,7 @@ func (s *Smart) selectProxies(metadata *C.Metadata, proxies []C.Proxy) ([]C.Prox
 
 	filtered, softSkipped := s.filterProxies(metadata, wildcardTarget, resultNames, resultWeights, proxies, maxSelected, isUDP)
 	// smartselect m: slow-winner stickiness. If the incumbent's real
-	// first-byte median trails a sampled peer by >150ms, promote that
+	// first-byte median trails a sampled peer by the relative gap, promote that
 	// peer to the front; otherwise give a low-sample, low-probe-delay
 	// node one rate-limited exploration dial (new nodes otherwise never
 	// collect the samples needed to compete). The dial winner re-pins
@@ -1087,7 +1087,7 @@ func (s *Smart) selectProxies(metadata *C.Metadata, proxies []C.Proxy) ([]C.Prox
 		for i, p := range filtered {
 			names[i] = p.Name()
 		}
-		pick := smartselect.FasterPeer(s.Name(), names[0], names)
+		pick := smartselect.FasterPeer(s.Name(), names[0], s.tolerance, names)
 		if pick == "" {
 			cands := make([]smartselect.Candidate, 0, len(proxies))
 			for _, p := range proxies {
@@ -1099,7 +1099,7 @@ func (s *Smart) selectProxies(metadata *C.Metadata, proxies []C.Proxy) ([]C.Prox
 					Cooled: smartselect.InCooldown(s.Name(), p.Name()),
 				})
 			}
-			pick = smartselect.ExplorePick(s.Name(), names[0], filtered[0].LastDelayForTestUrl(s.testUrl), cands)
+			pick = smartselect.ExplorePick(s.Name(), names[0], filtered[0].LastDelayForTestUrl(s.testUrl), s.tolerance, cands)
 		}
 		if pick != "" && pick != names[0] {
 			for i, p := range filtered {
@@ -1754,10 +1754,10 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 		// normal closes / remote-target errors must not drop a healthy pin
 		s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
 	}
-	// smartselect m: a winner that stays >150ms behind the best sampled
+	// smartselect m: a winner that stays relatively far behind the best sampled
 	// peer for 5 consecutive successes releases its pin (rate-limited
 	// inside NoteSlowPin) so the next dial re-competes by weight.
-	if !realFailed && downloadTotal > 0 && smartselect.NoteSlowPin(s.Name(), proxyName) {
+	if !realFailed && downloadTotal > 0 && smartselect.NoteSlowPin(s.Name(), proxyName, s.tolerance) {
 		s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
 	}
 	if failedBlock || (isDegraded && !needsConfirm) {

@@ -122,13 +122,15 @@ const (
 	failureHalfLife    = 6 * time.Hour
 	connectionHalfLife = 24 * time.Hour
 	cooldownOn         = 5 * time.Minute // base dial-failure cooldown, escalates x2, cap 30m
-	// m: slow-winner stickiness. A pinned/weighted winner whose real
-	// first-byte median trails the best sampled peer by >150ms for 5
-	// consecutive successful records releases its pin (at most once per
-	// 10m per node, anti ping-pong); selection then promotes the faster
-	// peer. Low-sample nodes (<3 successes) with a known probe delay get
-	// one exploration dial per group per 3m when the incumbent is slow.
-	slowPinGapMs       = 150.0
+	// m: slow-winner stickiness, fully generic relative criteria (no
+	// node/region/protocol special-casing): a winner whose real
+	// first-byte median trails the best sampled peer by more than
+	// max(group tolerance, 50% of the peer median) for 5 consecutive
+	// successful records releases its pin (at most once per 10m per
+	// node, anti ping-pong); selection then promotes the faster peer.
+	// Low-sample nodes (<3 successes) with a known probe delay get one
+	// exploration dial per group per 3m when the incumbent is slow by
+	// the same relative yardstick.
 	slowPinStreak      = 5
 	pinReleaseCooldown = 10 * time.Minute
 	exploreInterval    = 3 * time.Minute
@@ -751,14 +753,25 @@ func bestPeerLocked(group, exclude string, now time.Time) (string, float64, bool
 	return best, bestMed, best != ""
 }
 
+// slowGapMs is the generic relative slowness yardstick: the larger of
+// the group's own tolerance and half the faster peer's median. Purely
+// relative, so it scales from LAN-fast to intercontinental groups.
+func slowGapMs(peerMed float64, tolerance uint16) float64 {
+	gap := peerMed * 0.5
+	if float64(tolerance) > gap {
+		gap = float64(tolerance)
+	}
+	return gap
+}
+
 // NoteSlowPin is called after a successful record. It returns true when
 // the node's real first-byte median has trailed the best sampled peer by
-// >150ms for slowPinStreak consecutive records and the per-node release
+// more than slowGapMs for slowPinStreak consecutive records and the per-node release
 // cooldown has passed: the caller must drop the unwrap pin so the next
 // dial re-competes. Site-memory pins for the node are cleared here.
 // Anti ping-pong: medians (own >=5 samples, peer >=3), 5-record streak,
 // one release per node per 10m.
-func NoteSlowPin(group, node string) bool {
+func NoteSlowPin(group, node string, tolerance uint16) bool {
 	if !enabled.Load() {
 		return false
 	}
@@ -770,7 +783,7 @@ func NoteSlowPin(group, node string) bool {
 		return false
 	}
 	_, peerMed, ok := bestPeerLocked(group, node, now)
-	if !ok || median(a.firstByte)-peerMed <= slowPinGapMs {
+	if !ok || median(a.firstByte)-peerMed <= slowGapMs(peerMed, tolerance) {
 		a.slowStreak = 0
 		return false
 	}
@@ -790,11 +803,11 @@ func NoteSlowPin(group, node string) bool {
 }
 
 // FasterPeer returns a candidate (from names, typically the selected
-// list) whose sampled first-byte median beats the incumbent's by
-// >150ms, or "" if none. Selection-time promotion: releasing the pin
+// list) whose sampled first-byte median beats the incumbent's by more
+// than slowGapMs, or "" if none. Selection-time promotion: releasing the pin
 // alone does not tilt traffic while stored weights still rank the slow
 // winner first.
-func FasterPeer(group, incumbent string, names []string) string {
+func FasterPeer(group, incumbent string, tolerance uint16, names []string) string {
 	if !enabled.Load() || incumbent == "" {
 		return ""
 	}
@@ -806,7 +819,7 @@ func FasterPeer(group, incumbent string, names []string) string {
 		return ""
 	}
 	peer, peerMed, ok := bestPeerLocked(group, incumbent, now)
-	if !ok || median(inc.firstByte)-peerMed <= slowPinGapMs {
+	if !ok || median(inc.firstByte)-peerMed <= slowGapMs(peerMed, tolerance) {
 		return ""
 	}
 	for _, n := range names {
@@ -821,12 +834,12 @@ func FasterPeer(group, incumbent string, names []string) string {
 // or "". cands must be pre-filtered alive / UDP-capable / not cooled by
 // the caller. A candidate qualifies when it has <3 successes, a known
 // probe delay, and is plausibly much faster than the incumbent (probe
-// delay 150ms under the incumbent's real median, or 50ms under its
-// probe delay when no median exists). At most one pick per group per
+// delay under the incumbent's real median by more than slowGapMs, or
+// under its probe delay by more than slowGapMs when no median exists). At most one pick per group per
 // exploreInterval; a failed exploration cools the node down via the
 // normal dial-failure path, a successful one builds its sample count
 // until it qualifies as a peer for FasterPeer/NoteSlowPin.
-func ExplorePick(group, incumbent string, incumbentDelay uint16, cands []Candidate) string {
+func ExplorePick(group, incumbent string, incumbentDelay, tolerance uint16, cands []Candidate) string {
 	if !enabled.Load() {
 		return ""
 	}
@@ -850,15 +863,15 @@ func ExplorePick(group, incumbent string, incumbentDelay uint16, cands []Candida
 				continue
 			}
 			// already sampled and not fast: stop exploring it
-			if len(a.firstByte) > 0 && incMed > 0 && median(a.firstByte) > incMed-slowPinGapMs {
+			if len(a.firstByte) > 0 && incMed > 0 && median(a.firstByte) > incMed-slowGapMs(incMed, tolerance) {
 				continue
 			}
 		}
 		plausible := false
 		if incMed > 0 {
-			plausible = float64(c.Delay) < incMed-slowPinGapMs
+			plausible = float64(c.Delay) < incMed-slowGapMs(incMed, tolerance)
 		} else if delayKnown(incumbentDelay) {
-			plausible = int(c.Delay)+50 < int(incumbentDelay)
+			plausible = float64(c.Delay) < float64(incumbentDelay)-slowGapMs(float64(incumbentDelay), tolerance)
 		}
 		if plausible && (best == "" || c.Delay < bestDelay) {
 			best, bestDelay = c.Name, c.Delay

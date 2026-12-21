@@ -32,17 +32,17 @@ func TestAdjustWeightRules(t *testing.T) {
 	Configure(true, false, true, 8, 0)
 	// fast node with bandwidth history vs lossy node
 	for i := 0; i < 4; i++ {
-		Record(Event{Group: "G", Node: "fast", Host: "a.com", FirstByteMs: 150,
+		Record(Event{Group: "G", Node: "node-b", Host: "a.com", FirstByteMs: 150,
 			UploadBytes: 1, DownloadBytes: 20 << 20, PeakDownMbps: 100, DurationMs: 2000})
 	}
-	fast := AdjustWeight(ScoreInput{Group: "G", Node: "fast", Host: "a.com", BaseWeight: 0.8, LatencyMs: 150})
+	fast := AdjustWeight(ScoreInput{Group: "G", Node: "node-b", Host: "a.com", BaseWeight: 0.8, LatencyMs: 150})
 	lossy := AdjustWeight(ScoreInput{Group: "G", Node: "lossy", Host: "a.com", BaseWeight: 0.8, LatencyMs: 150, LossRate: 0.10})
 	if fast <= lossy {
 		t.Fatalf("fast %.4f should beat lossy %.4f (10%% loss = +128ms)", fast, lossy)
 	}
 	// cooldown kills bandwidth bonus: fail the fast node, weight must drop
-	Record(Event{Group: "G", Node: "fast", Failed: true})
-	cooled := AdjustWeight(ScoreInput{Group: "G", Node: "fast", Host: "a.com", BaseWeight: 0.8, LatencyMs: 150})
+	Record(Event{Group: "G", Node: "node-b", Failed: true})
+	cooled := AdjustWeight(ScoreInput{Group: "G", Node: "node-b", Host: "a.com", BaseWeight: 0.8, LatencyMs: 150})
 	if cooled >= fast {
 		t.Fatalf("cooldown %.4f should be < %.4f", cooled, fast)
 	}
@@ -275,12 +275,12 @@ func TestColdStartExploresFasterNode(t *testing.T) {
 	Configure(true, false, true, 8, 0)
 	// slow proven node first in config, fast unproven second, dead third
 	cands := []Candidate{
-		{Name: "slow", Delay: 200, Proven: true, Index: 0},
-		{Name: "fast", Delay: 60, Proven: false, Index: 1},
+		{Name: "node-a", Delay: 200, Proven: true, Index: 0},
+		{Name: "node-b", Delay: 60, Proven: false, Index: 1},
 		{Name: "dead", Delay: 0xffff, Cooled: true, Index: 2},
 	}
 	SortCandidates(cands, 100, false)
-	if cands[0].Name != "fast" {
+	if cands[0].Name != "node-b" {
 		t.Fatalf("must explore fast node, got order %s,%s,%s", cands[0].Name, cands[1].Name, cands[2].Name)
 	}
 	if cands[2].Name != "dead" {
@@ -288,20 +288,20 @@ func TestColdStartExploresFasterNode(t *testing.T) {
 	}
 	// within tolerance, proven keeps priority (no jitter churn)
 	cands = []Candidate{
-		{Name: "slow", Delay: 150, Proven: true, Index: 0},
-		{Name: "fast", Delay: 100, Proven: false, Index: 1},
+		{Name: "node-a", Delay: 150, Proven: true, Index: 0},
+		{Name: "node-b", Delay: 100, Proven: false, Index: 1},
 	}
 	SortCandidates(cands, 100, false)
-	if cands[0].Name != "slow" {
+	if cands[0].Name != "node-a" {
 		t.Fatal("within tolerance proven should keep priority")
 	}
 	// unknown delay unproven must not beat proven (b-version dead-node guard)
 	cands = []Candidate{
-		{Name: "slow", Delay: 200, Proven: true, Index: 0},
+		{Name: "node-a", Delay: 200, Proven: true, Index: 0},
 		{Name: "unknown", Delay: 0xffff, Proven: false, Index: 1},
 	}
 	SortCandidates(cands, 100, false)
-	if cands[0].Name != "slow" {
+	if cands[0].Name != "node-a" {
 		t.Fatal("unknown-delay node must not beat proven")
 	}
 }
@@ -531,9 +531,9 @@ func TestKVersionFixes(t *testing.T) {
 		t.Fatalf("50%% decayed failure rate must hurt weight: flaky %.4f clean %.4f", flaky, clean)
 	}
 	// <3 connections: no failure-rate penalty yet
-	b := &nodeAgg{group: "G", node: "new", connections: 2, failures: 2, lastSeen: now, lastDecay: now}
-	nodes[key("G", "new")] = b
-	if got := AdjustWeight(ScoreInput{Group: "G", Node: "new", BaseWeight: 0.8, LatencyMs: 150}); got != clean {
+	b := &nodeAgg{group: "G", node: "node-c", connections: 2, failures: 2, lastSeen: now, lastDecay: now}
+	nodes[key("G", "node-c")] = b
+	if got := AdjustWeight(ScoreInput{Group: "G", Node: "node-c", BaseWeight: 0.8, LatencyMs: 150}); got != clean {
 		t.Fatalf("connections<3 must not penalize: %.4f vs %.4f", got, clean)
 	}
 	// 2a: 0-byte download must not write site memory
@@ -645,58 +645,71 @@ func TestMVersionSlowPinAndExplore(t *testing.T) {
 		Record(Event{Group: "G", Node: node, Host: "a.com", Network: "tcp",
 			FirstByteMs: fb, UploadBytes: 1, DownloadBytes: 1 << 20, DurationMs: 1000})
 	}
-	// slow winner 436ms x10, fast peer 167ms x5 (silicon-valley shape)
+	// slow winner median 436 x10, fast peer median 167 x5
 	for i := 0; i < 10; i++ {
-		rec("slow", 436)
+		rec("node-a", 436)
 	}
 	for i := 0; i < 5; i++ {
-		rec("fast", 167)
+		rec("node-b", 167)
 	}
-	if got := FasterPeer("G", "slow", []string{"slow", "fast"}); got != "fast" {
+	if got := FasterPeer("G", "node-a", 100, []string{"node-a", "node-b"}); got != "node-b" {
 		t.Fatalf("FasterPeer=%q want fast", got)
 	}
-	if got := FasterPeer("G", "fast", []string{"fast", "slow"}); got != "" {
+	if got := FasterPeer("G", "node-b", 100, []string{"node-b", "node-a"}); got != "" {
 		t.Fatalf("FasterPeer for fast incumbent=%q want empty", got)
 	}
 	// slow pin releases only after 5 consecutive slow records, then cooldown
 	for i := 0; i < 4; i++ {
-		if NoteSlowPin("G", "slow") {
+		if NoteSlowPin("G", "node-a", 100) {
 			t.Fatalf("released early at streak %d", i+1)
 		}
 	}
-	if !NoteSlowPin("G", "slow") {
+	if !NoteSlowPin("G", "node-a", 100) {
 		t.Fatal("5th slow record must release pin")
 	}
 	for i := 0; i < 5; i++ {
-		if NoteSlowPin("G", "slow") {
+		if NoteSlowPin("G", "node-a", 100) {
 			t.Fatal("release cooldown must block re-release within 10m")
 		}
 	}
-	// exploration: unexplored 157ms candidate vs slow incumbent median 436
-	cands := []Candidate{{Name: "slow", Delay: 180}, {Name: "new", Delay: 157}, {Name: "far", Delay: 400}}
-	if got := ExplorePick("G", "slow", 180, cands); got != "new" {
+	// exploration: unexplored low-delay candidate vs slow incumbent
+	cands := []Candidate{{Name: "node-a", Delay: 180}, {Name: "node-c", Delay: 157}, {Name: "node-d", Delay: 400}}
+	if got := ExplorePick("G", "node-a", 180, 100, cands); got != "node-c" {
 		t.Fatalf("ExplorePick=%q want new", got)
 	}
-	if got := ExplorePick("G", "slow", 180, cands); got != "" {
+	if got := ExplorePick("G", "node-a", 180, 100, cands); got != "" {
 		t.Fatalf("ExplorePick rate limit broken, got %q", got)
 	}
 	// fast incumbent: no exploration (fresh group state via Reset)
 	Reset()
 	Configure(true, false, true, 8, 0)
 	for i := 0; i < 6; i++ {
-		rec("fast", 167)
+		rec("node-b", 167)
 	}
-	if got := ExplorePick("G", "fast", 170, []Candidate{{Name: "new", Delay: 157}}); got != "" {
+	if got := ExplorePick("G", "node-b", 170, 100, []Candidate{{Name: "node-c", Delay: 157}}); got != "" {
 		t.Fatalf("explore against fast incumbent=%q want empty", got)
+	}
+	// relative yardstick: 140 vs 80 (ratio 1.75 but diff 60 <= tolerance
+	// 100) must not release/promote; generic across latency scales
+	Reset()
+	Configure(true, false, true, 8, 0)
+	for i := 0; i < 6; i++ {
+		rec("node-a", 140)
+	}
+	for i := 0; i < 5; i++ {
+		rec("node-b", 80)
+	}
+	if got := FasterPeer("G", "node-a", 100, []string{"node-a", "node-b"}); got != "" {
+		t.Fatalf("within-tolerance gap promoted: %q", got)
 	}
 	// sampled-slow low-sample node stops being explored
 	Reset()
 	Configure(true, false, true, 8, 0)
 	for i := 0; i < 10; i++ {
-		rec("slow", 436)
+		rec("node-a", 436)
 	}
-	rec("new", 500)
-	if got := ExplorePick("G", "slow", 180, []Candidate{{Name: "new", Delay: 157}}); got != "" {
+	rec("node-c", 500)
+	if got := ExplorePick("G", "node-a", 180, 100, []Candidate{{Name: "node-c", Delay: 157}}); got != "" {
 		t.Fatalf("sampled-slow node explored again: %q", got)
 	}
 }
