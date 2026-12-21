@@ -61,6 +61,12 @@ Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支�
 
 ## 更新日志
 
+### lingxi-20261221q（2026-12-21，三通用 Bug 修复：落点失真 / 拨号超时吞账 / 决策去重）
+- ①慢 pin 释放 & FasterPeer 落点失真（21:05-21:22 实证：IPv6 死节点 alive=False 仍被选落点；东京 SaaS alive 却在 filtered 前 3 外、4 次释放 0 连接落过去）。改法：bestPeerLocked 只从调用方传入的当前存活候选集（AliveForTestUrl 且支持当前网络 TCP/UDP）选 peer，且要求近期新鲜样本（30 分钟）或探针延迟已知可达，陈旧僵尸不作落点；smart.go FasterPeerSiteCands 传全量存活 proxies（同 ExplorePickSite）不再截断 filtered，落点由既有前置逻辑进 filtered[0]/优选集前 3；NoteSlowPinSiteCands 同理只以存活候选为 peer。
+- ②高危吞账：singleDialContext 旧条件 `!Canceled && ctx.Err()==nil` 把 per-dial WithTimeout 的 DeadlineExceeded 全吞（Portland Reality 4 分钟 8 次 retry_switch 却 fail=0）。改 smartselect.ShouldRecordDialError：只父 ctx 主动 Canceled（含并行拨号输家取消）跳过记账，单次拨号超时必走 NoteDialError 冷却 + recordConnectionStats；UDP 路径同谓词。
+- ③decisions 去重：旧版仅比对环尾一条，多域名穿插失效（faster_peer 占 81%）。改按 (reason,group,from,to) 时间戳 map（不按 site 拆分），15s 内同类只记 1 条，map 超 512 清过期。
+- 验证：新增单测 TestQVersionFixes（死节点不作落点/存活 peer 在 filtered 外可晋升/陈旧僵尸不晋升但探针可达可晋升/只有死 peer 时慢 pin 不释放/DeadlineExceeded 记账且冷却、父 Canceled 不记/穿插 faster_peer 去重 5 条压 1 条+异目标+超窗重记）；go test smartselect+outboundgroup 全过，vet 三包通过。部署验证见下。
+
 ### lingxi-20261221p（2026-12-21，决策日志 + 网络质量门控 + 临时避让）
 - 三项全通用、收敛 smartselect 层（新文件 component/smartselect/p.go + smart.go/route 钩子），零协议层修改。①决策日志环 256，reason 七枚举，GET /smartselect/decisions?limit=100 倒序不落盘，相同决策 10s 去重（实测 faster_peer 每连接触发会刷环）。②网络门控：10s 跨组 >=3 不同节点入口拨号失败（remote error 剔除、同节点重复不计）冻结 30s，期间不累 failures/consecFails、不新冷却、不删 pin、不慢 pin 释放、Record 判定 false；任意拨号成功或到期恢复；metrics networkUnstable。③临时避让内存集合 group+node/全局，filterProxies/LessCandidate/FasterPeer/ExplorePick 跳过、全组兜底放行，GET/POST/DELETE /smartselect/avoid，metrics avoided。
 - 验证：新增单测 TestPVersionDecisionsGateAvoid（2 节点不触发/3 节点跨组触发且触发者不冷却/冻结期不累失败不冷却慢 pin 不释放/成功与到期恢复/同节点重复与 remote error 不触发；决策顺序字段与环封顶 256；避让 group/全局作用域、LessCandidate 避让垫底且全避让可排序兜底、ExplorePick 跳避让、删除/清空）；go test ./component/smartselect/... 全过，vet 三包通过。部署 core/clash_meta 重启，/version=lingxi-20261221p（-v 含 smart），decisions 实测有 faster_peer 记录、avoid POST/GET/DELETE 往返正常且已清、metrics networkUnstable=false/avoided 字段在，chatgpt 200、gstatic 204，kick 关，机上无备份/tmp 残留。

@@ -47,7 +47,8 @@ type failMark struct {
 
 var (
 	decisions     = make([]Decision, 0, decisionCap)
-	avoided       = map[string]bool{} // group\x00node; group "" = global
+	decisionDedup = map[string]time.Time{} // reason\x00group\x00from\x00to -> last logged
+	avoided       = map[string]bool{}      // group\x00node; group "" = global
 	failMarks     []failMark
 	unstableUntil time.Time
 )
@@ -57,15 +58,21 @@ func logDecisionLocked(d Decision) {
 	if d.Time.IsZero() {
 		d.Time = time.Now()
 	}
-	// Selection-time decisions (faster_peer) can fire per connection;
-	// collapse identical repeats within 10s so the ring stays useful.
-	if n := len(decisions); n > 0 {
-		last := decisions[n-1]
-		if last.Reason == d.Reason && last.Group == d.Group && last.Site == d.Site &&
-			last.From == d.From && last.To == d.To && d.Time.Sub(last.Time) < 10*time.Second {
-			return
+	// Selection-time decisions (faster_peer) can fire per connection and
+	// interleave across sites, so dedup by (reason,group,from,to) with a
+	// timestamp map (site not part of the key), 15s window (q).
+	dk := d.Reason + "\x00" + d.Group + "\x00" + d.From + "\x00" + d.To
+	if last, ok := decisionDedup[dk]; ok && d.Time.Sub(last) < 15*time.Second {
+		return
+	}
+	if len(decisionDedup) > 512 {
+		for k, at := range decisionDedup {
+			if d.Time.Sub(at) >= 15*time.Second {
+				delete(decisionDedup, k)
+			}
 		}
 	}
+	decisionDedup[dk] = d.Time
 	if len(decisions) >= decisionCap {
 		decisions = append(decisions[:0], decisions[1:]...)
 	}

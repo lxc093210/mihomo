@@ -372,9 +372,11 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 				}
 				prevName = proxy.Name()
 				finalErr = err
-				smartselect.NoteDialError(s.Name(), proxy.Name(), err.Error())
+				if smartselect.ShouldRecordDialError(err, ctx.Err()) {
+					smartselect.NoteDialError(s.Name(), proxy.Name(), err.Error())
+					go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err, 0, false)
+				}
 				s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
-				go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err, 0, false)
 				continue
 			}
 
@@ -468,7 +470,7 @@ func (s *Smart) singleDialContext(ctx context.Context, proxy C.Proxy, metadata *
 		if tunnel.ShouldStopRetry(err) {
 			return nil, connectTime, err
 		}
-		if !errors.Is(err, context.Canceled) && ctx.Err() == nil {
+		if smartselect.ShouldRecordDialError(err, ctx.Err()) {
 			// synchronous cooldown so the next selection skips this node at once
 			smartselect.NoteDialError(s.Name(), proxy.Name(), err.Error())
 			// metadata may be re-written by a later retry's selectProxies.
@@ -1201,19 +1203,21 @@ func (s *Smart) selectProxies(metadata *C.Metadata, proxies []C.Proxy) ([]C.Prox
 		for i, p := range filtered {
 			names[i] = p.Name()
 		}
-		pick := smartselect.FasterPeerSite(s.Name(), names[0], metadata.Host, s.tolerance, names)
-		if pick == "" {
-			cands := make([]smartselect.Candidate, 0, len(proxies))
-			for _, p := range proxies {
-				if !p.AliveForTestUrl(s.testUrl) || (isUDP && !p.SupportUDP()) {
-					continue
-				}
-				cands = append(cands, smartselect.Candidate{
-					Name: p.Name(), Delay: p.LastDelayForTestUrl(s.testUrl),
-					Cooled:  smartselect.InCooldown(s.Name(), p.Name()),
-					Avoided: smartselect.IsAvoided(s.Name(), p.Name()),
-				})
+		// full alive candidate set (not truncated filtered): a faster
+		// peer outside filtered top-3 must still be promotable (q)
+		cands := make([]smartselect.Candidate, 0, len(proxies))
+		for _, p := range proxies {
+			if !p.AliveForTestUrl(s.testUrl) || (isUDP && !p.SupportUDP()) {
+				continue
 			}
+			cands = append(cands, smartselect.Candidate{
+				Name: p.Name(), Delay: p.LastDelayForTestUrl(s.testUrl),
+				Cooled:  smartselect.InCooldown(s.Name(), p.Name()),
+				Avoided: smartselect.IsAvoided(s.Name(), p.Name()),
+			})
+		}
+		pick := smartselect.FasterPeerSiteCands(s.Name(), names[0], metadata.Host, s.tolerance, cands)
+		if pick == "" {
 			pick = smartselect.ExplorePickSite(s.Name(), names[0], metadata.Host, filtered[0].LastDelayForTestUrl(s.testUrl), s.tolerance, cands)
 		}
 		if pick != "" && pick != names[0] {
@@ -1891,7 +1895,20 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	// smartselect m: a winner that stays relatively far behind the best sampled
 	// peer for 5 consecutive successes releases its pin (rate-limited
 	// inside NoteSlowPin) so the next dial re-competes by weight.
-	if !realFailed && downloadTotal > 0 && smartselect.NoteSlowPinSite(s.Name(), proxyName, metadata.Host, s.tolerance) {
+	slowPinCands := make([]smartselect.Candidate, 0)
+	if !realFailed && downloadTotal > 0 {
+		for _, p := range s.GetProxies(true) {
+			if !p.AliveForTestUrl(s.testUrl) || (metadata.NetWork == C.UDP && !p.SupportUDP()) {
+				continue
+			}
+			slowPinCands = append(slowPinCands, smartselect.Candidate{
+				Name: p.Name(), Delay: p.LastDelayForTestUrl(s.testUrl),
+				Cooled:  smartselect.InCooldown(s.Name(), p.Name()),
+				Avoided: smartselect.IsAvoided(s.Name(), p.Name()),
+			})
+		}
+	}
+	if !realFailed && downloadTotal > 0 && smartselect.NoteSlowPinSiteCands(s.Name(), proxyName, metadata.Host, s.tolerance, slowPinCands) {
 		s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
 	}
 	if failedBlock || (isDegraded && !needsConfirm) {

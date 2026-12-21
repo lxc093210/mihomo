@@ -8,6 +8,8 @@
 package smartselect
 
 import (
+	"context"
+	"errors"
 	"math"
 	"sort"
 	"strings"
@@ -294,6 +296,19 @@ func IsRemoteTargetError(err string) bool {
 		}
 	}
 	return false
+}
+
+// ShouldRecordDialError decides whether a dial error is booked against
+// the node. Only an upstream/parent cancellation (context.Canceled,
+// including parallel-dial loser cancellation) skips booking; a single
+// dial's own timeout (context.DeadlineExceeded from the per-dial
+// WithTimeout, parent not cancelled) is a real node failure and must
+// cool down (q: the old ctx.Err()==nil check swallowed every timeout).
+func ShouldRecordDialError(err, ctxErr error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(ctxErr, context.Canceled) {
+		return false
+	}
+	return err != nil
 }
 
 // NoteDialError is NoteFailure with error classification: remote-reported
@@ -915,15 +930,35 @@ func AdjustWeight(in ScoreInput) float64 {
 	return w
 }
 
+// peerFreshWindow: a promotion/release target must have a fresh real
+// sample (or a known probe delay proving reachability). Stale medians
+// from hours ago must not attract traffic to a now-dead node (q).
+const peerFreshWindow = 30 * time.Minute
+
 // bestPeerLocked returns the sampled peer (not exclude, not cooled) with
-// the lowest first-byte median in the group. Caller holds mu.
-func bestPeerLocked(group, exclude string, now time.Time) (string, float64, bool) {
+// the lowest first-byte median in the group. When allowed is non-nil the
+// peer must be in the caller's current alive candidate set (alive for the
+// test URL and supporting the current network); dead/filtered-out nodes
+// are never chosen. Caller holds mu.
+func bestPeerLocked(group, exclude string, now time.Time, allowed map[string]Candidate) (string, float64, bool) {
 	best, bestMed := "", 0.0
 	for _, a := range nodes {
 		if a.group != group || a.node == exclude || len(a.firstByte) < exploreMinSamples {
 			continue
 		}
 		if now.Before(a.cooldownUntil) || avoidedLocked(group, a.node) {
+			continue
+		}
+		fresh := !a.lastSeen.IsZero() && now.Sub(a.lastSeen) <= peerFreshWindow
+		if allowed != nil {
+			c, ok := allowed[a.node]
+			if !ok || c.Cooled || c.Avoided {
+				continue
+			}
+			if !fresh && !delayKnown(c.Delay) {
+				continue
+			}
+		} else if !fresh {
 			continue
 		}
 		if med := median(a.firstByte); med > 0 && (best == "" || med < bestMed) {
@@ -956,6 +991,12 @@ func NoteSlowPin(group, node string, tolerance uint16) bool {
 }
 
 func NoteSlowPinSite(group, node, site string, tolerance uint16) bool {
+	return NoteSlowPinSiteCands(group, node, site, tolerance, nil)
+}
+
+// NoteSlowPinSiteCands is NoteSlowPinSite restricted to the caller's
+// current alive candidate set as peers (q).
+func NoteSlowPinSiteCands(group, node, site string, tolerance uint16, cands []Candidate) bool {
 	if !enabled.Load() {
 		return false
 	}
@@ -969,7 +1010,7 @@ func NoteSlowPinSite(group, node, site string, tolerance uint16) bool {
 	if a == nil || len(a.firstByte) < 5 {
 		return false
 	}
-	peer, peerMed, ok := bestPeerLocked(group, node, now)
+	peer, peerMed, ok := bestPeerLocked(group, node, now, candMap(cands))
 	if !ok || median(a.firstByte)-peerMed <= slowGapMs(peerMed, tolerance) {
 		a.slowStreak = 0
 		return false
@@ -1000,6 +1041,17 @@ func FasterPeer(group, incumbent string, tolerance uint16, names []string) strin
 }
 
 func FasterPeerSite(group, incumbent, site string, tolerance uint16, names []string) string {
+	cands := make([]Candidate, len(names))
+	for i, n := range names {
+		cands[i] = Candidate{Name: n}
+	}
+	return FasterPeerSiteCands(group, incumbent, site, tolerance, cands)
+}
+
+// FasterPeerSiteCands takes the full alive candidate set (not the
+// truncated filtered list), so a faster peer outside filtered top-3 can
+// still be promoted to filtered[0] by the caller (q).
+func FasterPeerSiteCands(group, incumbent, site string, tolerance uint16, cands []Candidate) string {
 	if !enabled.Load() || incumbent == "" {
 		return ""
 	}
@@ -1010,17 +1062,23 @@ func FasterPeerSite(group, incumbent, site string, tolerance uint16, names []str
 	if inc == nil || len(inc.firstByte) < 5 {
 		return ""
 	}
-	peer, peerMed, ok := bestPeerLocked(group, incumbent, now)
+	peer, peerMed, ok := bestPeerLocked(group, incumbent, now, candMap(cands))
 	if !ok || median(inc.firstByte)-peerMed <= slowGapMs(peerMed, tolerance) {
 		return ""
 	}
-	for _, n := range names {
-		if n == peer {
-			logDecisionLocked(Decision{Time: now, Group: group, Site: site, From: incumbent, To: peer, Reason: ReasonFasterPeer})
-			return peer
-		}
+	logDecisionLocked(Decision{Time: now, Group: group, Site: site, From: incumbent, To: peer, Reason: ReasonFasterPeer})
+	return peer
+}
+
+func candMap(cands []Candidate) map[string]Candidate {
+	if cands == nil {
+		return nil
 	}
-	return ""
+	m := make(map[string]Candidate, len(cands))
+	for _, c := range cands {
+		m[c.Name] = c
+	}
+	return m
 }
 
 // ExplorePick returns a low-sample candidate worth one exploration dial,
@@ -1184,6 +1242,7 @@ func Reset() {
 	exploreAt = map[string]time.Time{}
 	recentPick = map[string]pickMem{}
 	decisions = decisions[:0]
+	decisionDedup = map[string]time.Time{}
 	avoided = map[string]bool{}
 	failMarks = nil
 	unstableUntil = time.Time{}

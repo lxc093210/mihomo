@@ -1,6 +1,7 @@
 package smartselect
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"testing"
@@ -989,5 +990,89 @@ func TestPVersionDecisionsGateAvoid(t *testing.T) {
 	RemoveAvoid("", "")
 	if len(AvoidList()) != 0 || IsAvoided("H", "node-b") {
 		t.Fatal("clear-all avoid failed")
+	}
+}
+
+// q: alive-only peer targets, dial-timeout booking, decision dedup map.
+func TestQVersionFixes(t *testing.T) {
+	Reset()
+	Configure(true, false, true, 8, 0)
+	rec := func(node string, fb int64) {
+		Record(Event{Group: "G", Node: node, Host: "a.com", Network: "tcp",
+			FirstByteMs: fb, UploadBytes: 1, DownloadBytes: 1 << 20, DurationMs: 1000})
+	}
+	for i := 0; i < 10; i++ {
+		rec("node-slow", 600)
+	}
+	for i := 0; i < 5; i++ {
+		rec("node-dead", 90) // fastest median but not in alive set
+		rec("node-alive", 200)
+	}
+	alive := []Candidate{{Name: "node-slow", Delay: 300}, {Name: "node-alive", Delay: 226}}
+	// dead node (absent from alive set) never chosen; alive peer promoted
+	// even though it is outside any filtered top-3 (caller prepends it)
+	if got := FasterPeerSiteCands("G", "node-slow", "a.com", 100, alive); got != "node-alive" {
+		t.Fatalf("FasterPeer alive-only=%q want node-alive", got)
+	}
+	// stale zombie: alive-listed but no fresh sample and no probe delay
+	mu.Lock()
+	nodes[key("G", "node-alive")].lastSeen = time.Now().Add(-8 * time.Hour)
+	mu.Unlock()
+	stale := []Candidate{{Name: "node-slow", Delay: 300}, {Name: "node-alive", Delay: 0}}
+	if got := FasterPeerSiteCands("G", "node-slow", "a.com", 100, stale); got != "" {
+		t.Fatalf("stale zombie promoted: %q", got)
+	}
+	// probe-reachable (known delay) stale sample still qualifies
+	if got := FasterPeerSiteCands("G", "node-slow", "a.com", 100, alive); got != "node-alive" {
+		t.Fatalf("probe-reachable peer=%q want node-alive", got)
+	}
+	// NoteSlowPin with only dead peer in group history: no release
+	Reset()
+	Configure(true, false, true, 8, 0)
+	for i := 0; i < 10; i++ {
+		rec("node-slow", 600)
+	}
+	for i := 0; i < 5; i++ {
+		rec("node-dead", 90)
+	}
+	for i := 0; i < 6; i++ {
+		if NoteSlowPinSiteCands("G", "node-slow", "a.com", 100, []Candidate{{Name: "node-slow", Delay: 300}}) {
+			t.Fatal("slow pin released toward dead peer")
+		}
+	}
+	// dial timeout booking: per-dial DeadlineExceeded records + cools;
+	// parent Canceled does not
+	if !ShouldRecordDialError(context.DeadlineExceeded, context.DeadlineExceeded) {
+		t.Fatal("dial timeout must be recorded")
+	}
+	if ShouldRecordDialError(context.Canceled, context.Canceled) ||
+		ShouldRecordDialError(context.DeadlineExceeded, context.Canceled) {
+		t.Fatal("parent cancel must not be recorded")
+	}
+	if ShouldRecordDialError(nil, nil) {
+		t.Fatal("nil error must not be recorded")
+	}
+	NoteDialError("G", "node-timeout", context.DeadlineExceeded.Error())
+	if !InCooldown("G", "node-timeout") {
+		t.Fatal("dial timeout must trigger cooldown")
+	}
+	// decisions dedup: interleaved sites, same (reason,group,from,to)
+	Reset()
+	Configure(true, false, true, 8, 0)
+	now := time.Now()
+	mu.Lock()
+	for i, site := range []string{"a.com", "b.com", "a.com", "c.com", "b.com"} {
+		logDecisionLocked(Decision{Time: now.Add(time.Duration(i) * time.Second),
+			Group: "G", Site: site, From: "node-slow", To: "node-alive", Reason: ReasonFasterPeer})
+	}
+	// different target is a different decision
+	logDecisionLocked(Decision{Time: now.Add(6 * time.Second), Group: "G", Site: "a.com",
+		From: "node-slow", To: "node-other", Reason: ReasonFasterPeer})
+	// after 15s window it logs again
+	logDecisionLocked(Decision{Time: now.Add(20 * time.Second), Group: "G", Site: "a.com",
+		From: "node-slow", To: "node-alive", Reason: ReasonFasterPeer})
+	mu.Unlock()
+	if got := len(Decisions(0)); got != 3 {
+		t.Fatalf("dedup decisions=%d want 3", got)
 	}
 }
