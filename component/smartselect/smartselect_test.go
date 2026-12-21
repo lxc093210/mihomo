@@ -3,6 +3,7 @@ package smartselect
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -1129,5 +1130,180 @@ func TestRVersionCooldownAndDedup(t *testing.T) {
 	mu.Unlock()
 	if got := len(Decisions(0)); got != 4 {
 		t.Fatalf("dedup decisions=%d want 4 (fp@0, explore@0, explore@16, fp@61)", got)
+	}
+}
+
+// s: eight fixes from the f0b4da0 review.
+func TestSVersionFixes(t *testing.T) {
+	// 1: concurrent failures must not escalate cooldown to 30m
+	Reset()
+	Configure(true, false, true, 8, 0)
+	for i := 0; i < 5; i++ {
+		NoteFailure("G", "node-a")
+	}
+	mu.Lock()
+	a := nodes[key("G", "node-a")]
+	cf, cd := a.consecFails, time.Until(a.cooldownUntil)
+	mu.Unlock()
+	if cf != 1 || cd > 6*time.Minute {
+		t.Fatalf("concurrent failures escalated: consec=%d cooldown=%v want 1/~5m", cf, cd)
+	}
+	// failure after cooldown expiry escalates normally
+	mu.Lock()
+	a.cooldownUntil = time.Now().Add(-time.Second)
+	mu.Unlock()
+	NoteFailure("G", "node-a")
+	mu.Lock()
+	cf, cd = a.consecFails, time.Until(a.cooldownUntil)
+	mu.Unlock()
+	if cf != 2 || cd < 9*time.Minute || cd > 11*time.Minute {
+		t.Fatalf("post-expiry failure: consec=%d cooldown=%v want 2/~10m", cf, cd)
+	}
+
+	// 2: same dead node in 3 groups is not a local-link flap
+	Reset()
+	Configure(true, false, true, 8, 0)
+	NoteFailure("G1", "node-dead")
+	NoteFailure("G2", "node-dead")
+	NoteFailure("G3", "node-dead")
+	if NetworkUnstable() {
+		t.Fatal("same node failing in 3 groups tripped the network gate")
+	}
+	for _, g := range []string{"G1", "G2", "G3"} {
+		if !InCooldown(g, "node-dead") {
+			t.Fatalf("%s node-dead must cool normally", g)
+		}
+	}
+	// two more distinct nodes do trip it
+	NoteFailure("G1", "node-b")
+	NoteFailure("G1", "node-c")
+	if !NetworkUnstable() {
+		t.Fatal("3 distinct failing nodes must trip the network gate")
+	}
+
+	// 3: fast but >20% failure-rate peer is never promoted
+	Reset()
+	Configure(true, false, true, 8, 0)
+	rec := func(group, node, host string, fb int64) {
+		Record(Event{Group: group, Node: node, Host: host, Network: "tcp",
+			FirstByteMs: fb, UploadBytes: 1, DownloadBytes: 1 << 20, DurationMs: 1000})
+	}
+	for i := 0; i < 6; i++ {
+		rec("G", "node-slow", "a.com", 500)
+	}
+	for i := 0; i < 5; i++ {
+		rec("G", "node-flaky", "a.com", 50)
+	}
+	mu.Lock()
+	flaky := nodes[key("G", "node-flaky")]
+	flaky.connections, flaky.failures, flaky.lastDecay = 100, 87, time.Now()
+	mu.Unlock()
+	if got := FasterPeer("G", "node-slow", 100, []string{"node-slow", "node-flaky"}); got != "" {
+		t.Fatalf("87%%-failure peer promoted: %q", got)
+	}
+	for i := 0; i < 5; i++ {
+		rec("G", "node-healthy", "a.com", 120)
+	}
+	if got := FasterPeer("G", "node-slow", 100, []string{"node-slow", "node-flaky", "node-healthy"}); got != "node-healthy" {
+		t.Fatalf("healthy peer must win over flaky: %q", got)
+	}
+
+	// 4: policy-priority factor outranks probe delay (health guards first)
+	hi := Candidate{Name: "hi", Delay: 400, Factor: 2}
+	lo := Candidate{Name: "lo", Delay: 50, Factor: 1}
+	if !LessCandidate(hi, lo, 100, true) || LessCandidate(lo, hi, 100, true) {
+		t.Fatal("policy-priority must outrank delay ordering")
+	}
+	if !LessCandidate(lo, hi, 100, false) {
+		t.Fatal("without priority, faster delay must win")
+	}
+	hiSus := hi
+	hiSus.Suspected = true
+	if LessCandidate(hiSus, lo, 100, true) {
+		t.Fatal("suspected node must lose despite priority")
+	}
+
+	// 5: stale proven node is re-explorable, fresh proven is not
+	Reset()
+	Configure(true, false, true, 8, 0)
+	for i := 0; i < 6; i++ {
+		rec("G", "node-slow", "a.com", 500)
+		rec("G", "node-old", "a.com", 480)
+	}
+	cands := []Candidate{{Name: "node-old", Delay: 60}}
+	if got := ExplorePick("G", "node-slow", 500, 100, cands); got != "" {
+		t.Fatalf("fresh proven node explored: %q", got)
+	}
+	mu.Lock()
+	nodes[key("G", "node-old")].lastSeen = time.Now().Add(-peerFreshWindow - time.Minute)
+	delete(exploreAt, "G")
+	mu.Unlock()
+	if got := ExplorePick("G", "node-slow", 500, 100, cands); got != "node-old" {
+		t.Fatalf("stale proven node must be re-explorable: %q", got)
+	}
+
+	// 6: unexpected EOF is not a normal close
+	if isNormalClose("unexpected EOF") || isNormalClose("read: unexpected eof") {
+		t.Fatal("unexpected EOF classified as normal close")
+	}
+	if !isNormalClose("EOF") || !isNormalClose("ws closed: 1000") {
+		t.Fatal("clean closes must stay normal")
+	}
+	Reset()
+	Configure(true, false, true, 8, 0)
+	if !Record(Event{Group: "G", Node: "node-a", Host: "a.com", Failed: true,
+		DownloadBytes: 4096, FirstByteMs: 100, Error: "unexpected EOF"}) {
+		t.Fatal("unexpected EOF after download must count as real failure")
+	}
+
+	// 7: unwrap pin drops only on the node's own fault
+	remote := errors.New("remote error: open connection to 1.2.3.4:443: i/o timeout")
+	dial := errors.New("connect error: dial tcp 1.2.3.4:443: i/o timeout")
+	if ShouldDropUnwrapPin(remote, nil) {
+		t.Fatal("remote-target error must keep pin")
+	}
+	if ShouldDropUnwrapPin(context.Canceled, nil) || ShouldDropUnwrapPin(dial, context.Canceled) {
+		t.Fatal("cancellation must keep pin")
+	}
+	if !ShouldDropUnwrapPin(dial, nil) || !ShouldDropUnwrapPin(context.DeadlineExceeded, nil) {
+		t.Fatal("node's own dial failure/timeout must drop pin")
+	}
+	if ShouldDropUnwrapPin(nil, nil) {
+		t.Fatal("no error must keep pin")
+	}
+
+	// 8: same-site comparison only; under-sampled peer never promoted
+	Reset()
+	Configure(true, false, true, 8, 0)
+	for i := 0; i < 5; i++ {
+		rec("G", "node-slow", "x.com", 500) // slow on x.com
+		rec("G", "node-fast", "y.com", 50)  // fast only on y.com
+	}
+	for i := 0; i < 2; i++ {
+		rec("G", "node-fast", "x.com", 50) // only 2 same-site samples
+	}
+	cands = []Candidate{{Name: "node-slow", Delay: 500}, {Name: "node-fast", Delay: 50}}
+	if got := FasterPeerSiteCands("G", "node-slow", "www.x.com", 100, cands); got != "" {
+		t.Fatalf("cross-site/under-sampled peer promoted: %q", got)
+	}
+	for i := 0; i < 5; i++ {
+		if NoteSlowPinSiteCands("G", "node-slow", "www.x.com", 100, cands) {
+			t.Fatal("slow pin released toward under-sampled same-site peer")
+		}
+	}
+	rec("G", "node-fast", "x.com", 50) // 3rd same-site sample
+	if got := FasterPeerSiteCands("G", "node-slow", "www.x.com", 100, cands); got != "node-fast" {
+		t.Fatalf("same-site sampled peer must promote: %q", got)
+	}
+	// incumbent under-sampled on the site: no proactive switch either
+	Reset()
+	Configure(true, false, true, 8, 0)
+	for i := 0; i < 5; i++ {
+		rec("G", "node-slow", "y.com", 500)
+		rec("G", "node-fast", "x.com", 50)
+	}
+	rec("G", "node-slow", "x.com", 500)
+	if got := FasterPeerSiteCands("G", "node-slow", "www.x.com", 100, cands); got != "" {
+		t.Fatalf("incumbent under-sampled on site but promoted: %q", got)
 	}
 }

@@ -303,9 +303,12 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 					smartselect.NoteRetrySwitch(s.Name(), metadata.Host, prevName, batch[0].Name(), false)
 				}
 				prevName = batch[0].Name()
-				// failed node is already in synchronous cooldown and its
-				// pin is dropped below; next batch = next preferred node
-				s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
+				// failed node is already in synchronous cooldown; drop
+				// the pin only on the node's own fault, not on a
+				// remote-target error or parent cancellation (s)
+				if smartselect.ShouldDropUnwrapPin(err, ctx.Err()) {
+					s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
+				}
 				finalErr = err
 			} else {
 				if i > 0 {
@@ -320,7 +323,9 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 			}
 		}
 
-		s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
+		if smartselect.ShouldDropUnwrapPin(finalErr, ctx.Err()) {
+			s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
+		}
 
 		s.groupDialFailed(proxies, finalErr)
 
@@ -376,7 +381,9 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 					smartselect.NoteDialError(s.Name(), proxy.Name(), err.Error())
 					go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err, 0, false)
 				}
-				s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
+				if smartselect.ShouldDropUnwrapPin(err, ctx.Err()) {
+					s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
+				}
 				continue
 			}
 
@@ -396,7 +403,9 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 		}
 	}
 
-	s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
+	if smartselect.ShouldDropUnwrapPin(finalErr, ctx.Err()) {
+		s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
+	}
 
 	s.groupDialFailed(proxies, finalErr)
 

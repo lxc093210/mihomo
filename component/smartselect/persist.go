@@ -52,18 +52,22 @@ func statePath() string {
 }
 
 type persistedNode struct {
-	Group         string    `json:"group"`
-	Node          string    `json:"node"`
-	FirstByte     []float64 `json:"firstByte,omitempty"`
-	Burst         []float64 `json:"burst,omitempty"`
-	PeakDownMbps  float64   `json:"peakDownMbps,omitempty"`
-	PeakAt        time.Time `json:"peakAt,omitempty"`
-	Successes     int64     `json:"successes,omitempty"`
-	Connections   float64   `json:"connections,omitempty"`
-	Failures      float64   `json:"failures,omitempty"`
-	LastSeen      time.Time `json:"lastSeen"`
-	CooldownUntil time.Time `json:"cooldownUntil,omitempty"`
-	ConsecFails   int64     `json:"consecFails,omitempty"`
+	Group        string    `json:"group"`
+	Node         string    `json:"node"`
+	FirstByte    []float64 `json:"firstByte,omitempty"`
+	Burst        []float64 `json:"burst,omitempty"`
+	PeakDownMbps float64   `json:"peakDownMbps,omitempty"`
+	PeakAt       time.Time `json:"peakAt,omitempty"`
+	Successes    int64     `json:"successes,omitempty"`
+	Connections  float64   `json:"connections,omitempty"`
+	Failures     float64   `json:"failures,omitempty"`
+	LastSeen     time.Time `json:"lastSeen"`
+	// s: same-site first-byte samples, capped on flush (<=8 sites,
+	// <=8 samples each, only sites with >=3) so restart does not
+	// strand same-site comparison with no peer samples.
+	SiteFirst     map[string][]float64 `json:"siteFirst,omitempty"`
+	CooldownUntil time.Time            `json:"cooldownUntil,omitempty"`
+	ConsecFails   int64                `json:"consecFails,omitempty"`
 }
 
 type persistedSite struct {
@@ -158,6 +162,16 @@ func loadState() {
 			connections: pn.Connections, failures: pn.Failures,
 			lastDecay: pn.LastSeen,
 		}
+		for sk, samples := range pn.SiteFirst {
+			if len(samples) < siteMinSamples {
+				continue
+			}
+			if len(samples) > siteSampleCap {
+				samples = samples[len(samples)-siteSampleCap:]
+			}
+			a.addSiteSampleLocked(sk, 0, pn.LastSeen) // create entry
+			a.siteFirst[sk].samples = append([]float64(nil), samples...)
+		}
 		a.decayLocked(now) // idle time since lastSeen decays stale counters
 		if now.Before(pn.CooldownUntil) {
 			a.cooldownUntil = pn.CooldownUntil
@@ -243,6 +257,32 @@ func Flush() error {
 			PeakDownMbps: a.peakDownMbps, PeakAt: a.peakAt,
 			Successes: a.successes, LastSeen: a.lastSeen,
 			Connections: a.connections, Failures: a.failures,
+		}
+		if len(a.siteFirst) > 0 {
+			type kv struct {
+				k  string
+				ss *siteSamples
+			}
+			all := make([]kv, 0, len(a.siteFirst))
+			for k, ss := range a.siteFirst {
+				if len(ss.samples) >= siteMinSamples && now.Sub(ss.at) <= siteMaxAge {
+					all = append(all, kv{k, ss})
+				}
+			}
+			sort.Slice(all, func(i, j int) bool { return all[i].ss.at.After(all[j].ss.at) })
+			if len(all) > 8 {
+				all = all[:8]
+			}
+			if len(all) > 0 {
+				pn.SiteFirst = map[string][]float64{}
+				for _, e := range all {
+					samples := e.ss.samples
+					if len(samples) > 8 {
+						samples = samples[len(samples)-8:]
+					}
+					pn.SiteFirst[e.k] = append([]float64(nil), samples...)
+				}
+			}
 		}
 		if now.Before(a.cooldownUntil) {
 			pn.CooldownUntil = a.cooldownUntil

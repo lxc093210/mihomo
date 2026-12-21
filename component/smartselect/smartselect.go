@@ -162,6 +162,11 @@ const (
 	burstMinSamples = 3
 	burstPenaltyCap = 300.0 // ms of effective-delay penalty at most
 	alignWindow     = 500 * time.Millisecond
+	// s: same-site comparison caps (bounded memory/state file).
+	siteSampleCap   = 16 // samples kept per node per site
+	siteKeysPerNode = 32 // sites kept per node (LRU by last sample)
+	siteMinSamples  = 3  // same-site samples needed to compare/promote
+	peerMaxFailRate = 0.2
 	recentPickCap   = 512
 )
 
@@ -185,6 +190,15 @@ type nodeAgg struct {
 	lastFailNote  time.Time
 	slowStreak    int
 	lastPinRel    time.Time
+	// s: per-site first-byte samples (comparableSiteKey -> samples).
+	// Global median mixes sites with different baseline latency, so
+	// proactive switching compares same-site samples only.
+	siteFirst map[string]*siteSamples
+}
+
+type siteSamples struct {
+	samples []float64
+	at      time.Time
 }
 
 type pickMem struct {
@@ -312,6 +326,14 @@ func ShouldRecordDialError(err, ctxErr error) bool {
 	return err != nil
 }
 
+// ShouldDropUnwrapPin decides whether a dial error may drop the unwrap
+// pin: only the node's own fault. Remote-target errors (node reachable,
+// target dead) and parent cancellation must keep a healthy pin (s).
+func ShouldDropUnwrapPin(err, ctxErr error) bool {
+	return err != nil && ShouldRecordDialError(err, ctxErr) &&
+		!IsRemoteTargetError(err.Error())
+}
+
 // NoteDialError is NoteFailure with error classification: remote-reported
 // target errors do not trigger cooldown. Returns true if cooldown applied.
 func NoteDialError(group, node, err string) bool {
@@ -345,6 +367,16 @@ func NoteFailure(group, node string) {
 	// cooling every good node.
 	if noteEntryFailureLocked(group, node, now) {
 		a.lastSeen = now
+		return
+	}
+	// s: concurrent failures of one node (parallel dials / retries)
+	// must not each escalate the cooldown 5m->10m->30m. While already
+	// cooling, further failure notes only refresh timestamps; the
+	// next escalation requires a failure after this cooldown expires
+	// (or a success clearing consecFails first).
+	if now.Before(a.cooldownUntil) {
+		a.lastSeen = now
+		a.lastFailNote = now
 		return
 	}
 	a.decayLocked(now)
@@ -410,6 +442,12 @@ func LessCandidate(a, b Candidate, tolerance uint16, hasPriority bool) bool {
 	if a.Suspected != b.Suspected {
 		return !a.Suspected
 	}
+	// s: explicit policy-priority outranks probe-delay ordering; the
+	// user configured the factor on purpose. Cooled/avoided/suspected
+	// still lose first (health guards above).
+	if hasPriority && a.Factor != b.Factor {
+		return a.Factor > b.Factor
+	}
 	if delayKnown(a.Delay) && delayKnown(b.Delay) {
 		var diff uint16
 		if a.Delay > b.Delay {
@@ -455,6 +493,11 @@ func SortCandidates(c []Candidate, tolerance uint16, hasPriority bool) {
 // client hung up after data flowed), not a node failure.
 func isNormalClose(err string) bool {
 	e := strings.ToLower(err)
+	// s: "unexpected EOF" is a truncated stream, not a clean close;
+	// it contains "eof" so it must be excluded before the list match.
+	if strings.Contains(e, "unexpected eof") {
+		return false
+	}
 	for _, s := range []string{
 		"ws closed: 1000", "ws closed: 1001", "eof",
 		"use of closed network connection", "context canceled",
@@ -577,6 +620,7 @@ func Record(e Event) bool {
 	}
 	if e.FirstByteMs > 0 && e.DownloadBytes > 0 {
 		a.firstByte = appendSample(a.firstByte, float64(e.FirstByteMs))
+		a.addSiteSampleLocked(comparableSiteKey(e.Host), float64(e.FirstByteMs), e.Time)
 	}
 	// n: burst sample only from connections that actually delivered the
 	// full 512KB without failing; long-tail trickle connections that
@@ -671,6 +715,69 @@ func SiteKeys(host, asn string) []string {
 		keys = append(keys, "asn:"+asn)
 	}
 	return keys
+}
+
+// comparableSiteKey is the single key under which first-byte samples are
+// compared across nodes: ecosystem when known, else registrable suffix,
+// else exact host. Same granularity AlignPick uses, so page/media/auth
+// of one service compare together but unrelated sites never mix (s).
+func comparableSiteKey(host string) string {
+	if eco := EcosystemOf(host); eco != "" {
+		return "eco:" + eco
+	}
+	ks := SiteKeys(host, "")
+	if len(ks) == 0 {
+		return ""
+	}
+	for _, k := range ks {
+		if strings.HasPrefix(k, "suffix:") {
+			return k
+		}
+	}
+	// 2-label host: SiteKeys yields only host:<registrable>; normalize
+	// to the suffix form so x.com and www.x.com share one key.
+	return "suffix:" + strings.TrimPrefix(ks[len(ks)-1], "host:")
+}
+
+// siteMedianLocked returns the node's same-site first-byte median and
+// sample count. Caller holds mu.
+func (a *nodeAgg) siteMedianLocked(siteKey string) (float64, int) {
+	if a == nil || siteKey == "" {
+		return 0, 0
+	}
+	ss := a.siteFirst[siteKey]
+	if ss == nil {
+		return 0, 0
+	}
+	return median(ss.samples), len(ss.samples)
+}
+
+func (a *nodeAgg) addSiteSampleLocked(siteKey string, v float64, at time.Time) {
+	if siteKey == "" {
+		return
+	}
+	if a.siteFirst == nil {
+		a.siteFirst = map[string]*siteSamples{}
+	}
+	ss := a.siteFirst[siteKey]
+	if ss == nil {
+		if len(a.siteFirst) >= siteKeysPerNode {
+			oldest, oldestAt := "", time.Time{}
+			for k, v := range a.siteFirst {
+				if oldest == "" || v.at.Before(oldestAt) {
+					oldest, oldestAt = k, v.at
+				}
+			}
+			delete(a.siteFirst, oldest)
+		}
+		ss = &siteSamples{}
+		a.siteFirst[siteKey] = ss
+	}
+	if len(ss.samples) >= siteSampleCap {
+		ss.samples = append(ss.samples[:0], ss.samples[1:]...)
+	}
+	ss.samples = append(ss.samples, v)
+	ss.at = at
 }
 
 // EcosystemOf returns the cross-domain ecosystem a host belongs to
@@ -840,6 +947,13 @@ func AdjustWeight(in ScoreInput) float64 {
 			decayedFailRate = a.failures / a.connections
 		}
 		fbMed = median(a.firstByte)
+		// s: prefer same-site median when sampled enough; global
+		// median mixes sites with different baselines. Insufficient
+		// same-site samples fall back to global (weighting is not a
+		// proactive switch; FasterPeer/NoteSlowPin are stricter).
+		if med, n := a.siteMedianLocked(comparableSiteKey(in.Host)); n >= siteMinSamples && med > 0 {
+			fbMed = med
+		}
 		if len(a.burst) >= burstMinSamples {
 			burstMed = median(a.burst)
 			burstSamples = len(a.burst)
@@ -953,12 +1067,33 @@ const peerFreshWindow = 30 * time.Minute
 // test URL and supporting the current network); dead/filtered-out nodes
 // are never chosen. Caller holds mu.
 func bestPeerLocked(group, exclude string, now time.Time, allowed map[string]Candidate) (string, float64, bool) {
+	return bestPeerSiteLocked(group, exclude, "", now, allowed)
+}
+
+// bestPeerSiteLocked is bestPeerLocked comparing same-site samples when
+// siteKey != "" (s): a peer needs >=siteMinSamples on that site, its
+// median is that site's, never the cross-site global median.
+func bestPeerSiteLocked(group, exclude, siteKey string, now time.Time, allowed map[string]Candidate) (string, float64, bool) {
 	best, bestMed := "", 0.0
 	for _, a := range nodes {
-		if a.group != group || a.node == exclude || len(a.firstByte) < exploreMinSamples {
+		if a.group != group || a.node == exclude {
+			continue
+		}
+		peerMed, peerN := median(a.firstByte), len(a.firstByte)
+		if siteKey != "" {
+			peerMed, peerN = a.siteMedianLocked(siteKey)
+		}
+		if peerN < exploreMinSamples {
 			continue
 		}
 		if now.Before(a.cooldownUntil) || avoidedLocked(group, a.node) {
+			continue
+		}
+		// s: a fast-but-flaky peer must not be promoted: decayed
+		// failure rate above 20% (with enough connections to judge)
+		// disqualifies it regardless of first-byte median.
+		a.decayLocked(now)
+		if a.connections >= 3 && a.failures/a.connections > peerMaxFailRate {
 			continue
 		}
 		fresh := !a.lastSeen.IsZero() && now.Sub(a.lastSeen) <= peerFreshWindow
@@ -973,8 +1108,8 @@ func bestPeerLocked(group, exclude string, now time.Time, allowed map[string]Can
 		} else if !fresh {
 			continue
 		}
-		if med := median(a.firstByte); med > 0 && (best == "" || med < bestMed) {
-			best, bestMed = a.node, med
+		if peerMed > 0 && (best == "" || peerMed < bestMed) {
+			best, bestMed = a.node, peerMed
 		}
 	}
 	return best, bestMed, best != ""
@@ -1019,11 +1154,25 @@ func NoteSlowPinSiteCands(group, node, site string, tolerance uint16, cands []Ca
 		return false
 	}
 	a := nodes[key(group, node)]
-	if a == nil || len(a.firstByte) < 5 {
+	if a == nil {
 		return false
 	}
-	peer, peerMed, ok := bestPeerLocked(group, node, now, candMap(cands))
-	if !ok || median(a.firstByte)-peerMed <= slowGapMs(peerMed, tolerance) {
+	// s: with a known site, compare same-site medians only; either
+	// side under-sampled on this site means no proactive release
+	// (exploration collects the missing samples instead).
+	siteKey := comparableSiteKey(site)
+	ownMed, ownN := median(a.firstByte), len(a.firstByte)
+	if siteKey != "" {
+		ownMed, ownN = a.siteMedianLocked(siteKey)
+		if ownN < siteMinSamples {
+			a.slowStreak = 0
+			return false
+		}
+	} else if ownN < 5 {
+		return false
+	}
+	peer, peerMed, ok := bestPeerSiteLocked(group, node, siteKey, now, candMap(cands))
+	if !ok || ownMed-peerMed <= slowGapMs(peerMed, tolerance) {
 		a.slowStreak = 0
 		return false
 	}
@@ -1071,11 +1220,21 @@ func FasterPeerSiteCands(group, incumbent, site string, tolerance uint16, cands 
 	mu.Lock()
 	defer mu.Unlock()
 	inc := nodes[key(group, incumbent)]
-	if inc == nil || len(inc.firstByte) < 5 {
+	if inc == nil {
 		return ""
 	}
-	peer, peerMed, ok := bestPeerLocked(group, incumbent, now, candMap(cands))
-	if !ok || median(inc.firstByte)-peerMed <= slowGapMs(peerMed, tolerance) {
+	siteKey := comparableSiteKey(site)
+	incMed, incN := median(inc.firstByte), len(inc.firstByte)
+	if siteKey != "" {
+		incMed, incN = inc.siteMedianLocked(siteKey)
+		if incN < siteMinSamples {
+			return ""
+		}
+	} else if incN < 5 {
+		return ""
+	}
+	peer, peerMed, ok := bestPeerSiteLocked(group, incumbent, siteKey, now, candMap(cands))
+	if !ok || incMed-peerMed <= slowGapMs(peerMed, tolerance) {
 		return ""
 	}
 	logDecisionLocked(Decision{Time: now, Group: group, Site: site, From: incumbent, To: peer, Reason: ReasonFasterPeer})
@@ -1117,8 +1276,15 @@ func ExplorePickSite(group, incumbent, site string, incumbentDelay, tolerance ui
 		return ""
 	}
 	incMed := 0.0
-	if inc := nodes[key(group, incumbent)]; inc != nil && len(inc.firstByte) >= 5 {
-		incMed = median(inc.firstByte)
+	siteKey := comparableSiteKey(site)
+	if inc := nodes[key(group, incumbent)]; inc != nil {
+		if siteKey != "" {
+			if med, n := inc.siteMedianLocked(siteKey); n >= siteMinSamples {
+				incMed = med
+			}
+		} else if len(inc.firstByte) >= 5 {
+			incMed = median(inc.firstByte)
+		}
 	}
 	best, bestDelay := "", uint16(0)
 	for _, c := range cands {
@@ -1126,11 +1292,21 @@ func ExplorePickSite(group, incumbent, site string, incumbentDelay, tolerance ui
 			continue
 		}
 		if a := nodes[key(group, c.Name)]; a != nil {
-			if a.successes >= exploreMinSamples || now.Before(a.cooldownUntil) {
+			// s: samples older than peerFreshWindow are stale; a node
+			// proven long ago must be re-explorable or its slow old
+			// data can never refresh.
+			stale := now.Sub(a.lastSeen) > peerFreshWindow
+			if now.Before(a.cooldownUntil) ||
+				(!stale && a.successes >= exploreMinSamples) {
 				continue
 			}
-			// already sampled and not fast: stop exploring it
-			if len(a.firstByte) > 0 && incMed > 0 && median(a.firstByte) > incMed-slowGapMs(incMed, tolerance) {
+			// already sampled (fresh, same site when known) and not
+			// fast: stop exploring it
+			candMed, candN := median(a.firstByte), len(a.firstByte)
+			if siteKey != "" {
+				candMed, candN = a.siteMedianLocked(siteKey)
+			}
+			if !stale && candN > 0 && incMed > 0 && candMed > incMed-slowGapMs(incMed, tolerance) {
 				continue
 			}
 		}

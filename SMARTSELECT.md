@@ -61,6 +61,17 @@ Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支�
 
 ## 更新日志
 
+### lingxi-20261221s（2026-12-21，f0b4da0 八项审查修复；只编译验证、未部署，用户已切官方内核）
+- ①并发失败升冷却：NoteFailure 冷却期内直接 return（只刷新 lastSeen/lastFailNote），并行拨号/重试的多次失败不再把 5 分钟逐级升到 30 分钟；冷却过期后再失败才正常升级。
+- ②网络门控误判：noteEntryFailureLocked distinct 键由 group+node 改为 node，同一死节点在 3 个组失败只算 1 个，不再误判本地断网冻结学习。
+- ③快而 flaky 的 peer 晋升：bestPeerLocked 先 decay，connections>=3 且衰减失败率 >20% 的节点不作晋升/释放落点（87% 失败率首字节再快也不选）。
+- ④policy-priority 被延迟排序压过：LessCandidate 在冷却/避让/可疑健康守卫之后、探针延迟比较之前先比 Factor，用户显式优先级优先于延迟。
+- ⑤陈旧样本永不刷新：ExplorePickSite 中 lastSeen 超 peerFreshWindow(30m) 的节点视为 stale，成功满 3 次也可再探索；「已采样不快就跳过」只对新鲜样本生效。
+- ⑥unexpected EOF 误判正常关闭：isNormalClose 先排除 unexpected eof（截断流），再匹配 eof/ws closed 等干净关闭。
+- ⑦目标站错误/取消删 unwrap pin：新增 ShouldDropUnwrapPin（节点自身故障才删），smart.go DialContext/ListenPacketContext 每批/每次尝试及收尾四处删 pin 全改走该谓词；remote error 与父 ctx 取消保 pin。
+- ⑧设计：首字节同站点比较。nodeAgg 新增 siteFirst（comparableSiteKey=生态>后缀>host 归一，x.com 与 www.x.com 同键；每节点 <=32 站点 LRU、每站 <=16 样本）。FasterPeer/NoteSlowPin 已知站点时只比同站点中位，现任与 peer 各需 >=3 同站点样本，任一不足不主动换/不释放（探索负责采样本）；AdjustWeight 同站点样本足时用同站点中位、不足回退全局（权重非主动切换，取舍：避免冷站点权重失真）；ExplorePick 现任中位同样优先同站点。siteFirst 随 state 落盘（每节点 <=8 站点、每站 <=8 样本、仅 >=3 样本且 6h 内），防重启后 peer 无同站点样本而永不晋升。无站点（site="") 时保留全局中位旧行为。
+- 验证：新增单测 TestSVersionFixes 逐条覆盖八项（并发 5 次失败 consec=1/冷却约 5m、过期后再失败升 10m；同节点 3 组不触发门控且各组正常冷却、3 个不同节点触发；87% 失败率 peer 不晋升、健康 peer 胜出；Factor 压延迟且可疑仍垫底；新鲜已证明不探索、陈旧可再探索；unexpected EOF 记真失败而干净关闭仍正常；ShouldDropUnwrapPin remote/取消保 pin、拨号失败/超时删 pin；跨站点/同站点样本不足不晋升不释放、补满 3 样本才晋升、现任同站点样本不足不晋升）。go test smartselect+outboundgroup 全过，vet 三包（smartselect/outboundgroup/hub-route）通过。编译 lingxi-20261221s（BuildTime=smart，-v 含 smart）验证通过；未部署路由器（用户已切官方 alpha-gbc76c13 并删残留）。
+
 ### lingxi-20261221r（2026-12-21，小补丁：老连接秒解冷却 + faster_peer 去重放宽）
 - ①存量老连接秒解硬冷却（q 版晚高峰实证：Portland Reality 21:48:25 fail_cooldown 应冷 5 分钟，21:49:20 已 cd=false 重新接流）：节点进冷却前已建立的长连接正常关闭走 Record 成功清零 cooldownUntil。改法：nodeAgg 记 cooldownSetAt（NoteFailure/Record 失败/停滞冷却/RecordKick/持久化恢复五处写入）；Record 成功仅当连接建立时刻（e.Time-DurationMs）晚于 cooldownSetAt（冷却后新拨号成功，如全组冷却兜底）才清 cooldownUntil+consecFails，老连接关闭不解封。
 - ②decisions 去重：faster_peer 多组多对每 15s 轮流写仍占环 96/100，窗口 15s→60s（其他 reason 保持 15s），慢 pin/冷却/重试记录留存更久。

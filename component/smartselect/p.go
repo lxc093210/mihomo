@@ -133,7 +133,9 @@ func noteEntryFailureLocked(group, node string, now time.Time) bool {
 		}
 	}
 	failMarks = kept
-	k := key(group, node)
+	// s: distinct by node only: the same dead node failing in 3
+	// groups is one dead node, not a local-link flap.
+	k := node
 	if !distinct[k] {
 		failMarks = append(failMarks, failMark{at: now, k: k})
 		distinct[k] = true
