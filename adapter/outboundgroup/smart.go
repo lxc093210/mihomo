@@ -273,6 +273,7 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 
 	tryDial := func(proxies []C.Proxy, pinned bool, keepPin bool) (C.Conn, error) {
 		var finalErr error
+		prevName := ""
 		attempts := maxRetries
 		if smartselect.RetryEnabled() {
 			// preferred set (top 3) + at most 2 in-connection retries:
@@ -299,19 +300,21 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 					return nil, err
 				}
 				if i > 0 {
-					smartselect.NoteRetry(false)
+					smartselect.NoteRetrySwitch(s.Name(), metadata.Host, prevName, batch[0].Name(), false)
 				}
+				prevName = batch[0].Name()
 				// failed node is already in synchronous cooldown and its
 				// pin is dropped below; next batch = next preferred node
 				s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
 				finalErr = err
 			} else {
 				if i > 0 {
-					smartselect.NoteRetry(true)
+					smartselect.NoteRetrySwitch(s.Name(), metadata.Host, prevName, p.Name(), true)
 				}
 				if !keepPin {
 					s.adoptUnwrapWinner(metadata, p)
 				}
+				smartselect.NoteDialSuccess()
 				s.onDialSuccess()
 				return s.WrapConnWithMetric(c, p, metadata, connectTime), nil
 			}
@@ -343,6 +346,7 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 	}
 
 	singleProxyRetry := (len(proxies) == 1)
+	prevName := ""
 
 	for i := 0; i < limit; i++ {
 		proxy := proxies[i]
@@ -364,8 +368,9 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 					return nil, err
 				}
 				if i > 0 {
-					smartselect.NoteRetry(false)
+					smartselect.NoteRetrySwitch(s.Name(), metadata.Host, prevName, proxy.Name(), false)
 				}
+				prevName = proxy.Name()
 				finalErr = err
 				smartselect.NoteDialError(s.Name(), proxy.Name(), err.Error())
 				s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
@@ -374,11 +379,12 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 			}
 
 			if i > 0 {
-				smartselect.NoteRetry(true)
+				smartselect.NoteRetrySwitch(s.Name(), metadata.Host, prevName, proxy.Name(), true)
 			}
 			if !keepPin {
 				s.adoptUnwrapWinner(metadata, proxy)
 			}
+			smartselect.NoteDialSuccess()
 			s.onDialSuccess()
 			return s.WrapPacketConnWithMetric(pc, proxy, metadata, connectTime), nil
 		}
@@ -881,9 +887,9 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 		if proxy == nil || blockedNodes[name] || !proxy.AliveForTestUrl(s.testUrl) || (isUDP && !proxy.SupportUDP()) {
 			continue
 		}
-		if smartselect.InCooldown(s.Name(), name) {
-			// recently failed to dial: never selected while alternatives exist
-			// (last-resort padding below may still use it if everything cooled)
+		if smartselect.InCooldown(s.Name(), name) || smartselect.IsAvoided(s.Name(), name) {
+			// recently failed / temporarily avoided: never selected while
+			// alternatives exist (last-resort padding may still use it)
 			if i == 0 {
 				softSkipped = true
 			}
@@ -946,6 +952,7 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 			Name: p.Name(), Delay: p.LastDelayForTestUrl(s.testUrl), Index: i,
 			Suspected: s.exitWatch.Suspected(wildcardTarget, p.Name()),
 			Cooled:    smartselect.InCooldown(s.Name(), p.Name()),
+			Avoided:   smartselect.IsAvoided(s.Name(), p.Name()),
 			Proven:    smartselect.HasSuccess(s.Name(), p.Name()),
 		}
 		if hasPriority {
@@ -973,7 +980,7 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 		if blockedNodes[name] {
 			continue
 		}
-		if smartselect.InCooldown(s.Name(), name) {
+		if smartselect.InCooldown(s.Name(), name) || smartselect.IsAvoided(s.Name(), name) {
 			continue
 		}
 		if !kp.proxy.AliveForTestUrl(s.testUrl) || (isUDP && !kp.proxy.SupportUDP()) {
@@ -1194,7 +1201,7 @@ func (s *Smart) selectProxies(metadata *C.Metadata, proxies []C.Proxy) ([]C.Prox
 		for i, p := range filtered {
 			names[i] = p.Name()
 		}
-		pick := smartselect.FasterPeer(s.Name(), names[0], s.tolerance, names)
+		pick := smartselect.FasterPeerSite(s.Name(), names[0], metadata.Host, s.tolerance, names)
 		if pick == "" {
 			cands := make([]smartselect.Candidate, 0, len(proxies))
 			for _, p := range proxies {
@@ -1203,10 +1210,11 @@ func (s *Smart) selectProxies(metadata *C.Metadata, proxies []C.Proxy) ([]C.Prox
 				}
 				cands = append(cands, smartselect.Candidate{
 					Name: p.Name(), Delay: p.LastDelayForTestUrl(s.testUrl),
-					Cooled: smartselect.InCooldown(s.Name(), p.Name()),
+					Cooled:  smartselect.InCooldown(s.Name(), p.Name()),
+					Avoided: smartselect.IsAvoided(s.Name(), p.Name()),
 				})
 			}
-			pick = smartselect.ExplorePick(s.Name(), names[0], filtered[0].LastDelayForTestUrl(s.testUrl), s.tolerance, cands)
+			pick = smartselect.ExplorePickSite(s.Name(), names[0], metadata.Host, filtered[0].LastDelayForTestUrl(s.testUrl), s.tolerance, cands)
 		}
 		if pick != "" && pick != names[0] {
 			for i, p := range filtered {
@@ -1883,7 +1891,7 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	// smartselect m: a winner that stays relatively far behind the best sampled
 	// peer for 5 consecutive successes releases its pin (rate-limited
 	// inside NoteSlowPin) so the next dial re-competes by weight.
-	if !realFailed && downloadTotal > 0 && smartselect.NoteSlowPin(s.Name(), proxyName, s.tolerance) {
+	if !realFailed && downloadTotal > 0 && smartselect.NoteSlowPinSite(s.Name(), proxyName, metadata.Host, s.tolerance) {
 		s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
 	}
 	if failedBlock || (isDegraded && !needsConfirm) {

@@ -72,6 +72,14 @@ func NoteRetry(success bool) {
 		retrySuccess.Add(1)
 	}
 }
+
+// NoteRetrySwitch counts a retry and logs the switch decision.
+func NoteRetrySwitch(group, site, from, to string, success bool) {
+	NoteRetry(success)
+	mu.Lock()
+	defer mu.Unlock()
+	logDecisionLocked(Decision{Group: group, Site: site, From: from, To: to, Reason: ReasonRetrySwitch})
+}
 func StallSeconds() int64 {
 	if v := stallSecs.Load(); v > 0 {
 		return v
@@ -316,11 +324,19 @@ func NoteFailure(group, node string) {
 			pruneNodesLocked(now)
 		}
 	}
+	// p: network-quality gate. Cross-group multi-node entry failures in
+	// a short window = local link flap; freeze learning instead of
+	// cooling every good node.
+	if noteEntryFailureLocked(group, node, now) {
+		a.lastSeen = now
+		return
+	}
 	a.decayLocked(now)
 	a.consecFails++
 	a.lastFailNote = now
 	a.cooldownUntil = now.Add(cooldownFor(a.consecFails))
 	a.lastSeen = now
+	logDecisionLocked(Decision{Time: now, Group: group, From: node, Reason: ReasonFailCooldown})
 	markDirty()
 }
 
@@ -351,6 +367,7 @@ type Candidate struct {
 	Name      string
 	Delay     uint16
 	Cooled    bool
+	Avoided   bool
 	Suspected bool
 	Proven    bool
 	Factor    float64
@@ -369,6 +386,9 @@ func delayKnown(d uint16) bool { return d != 0 && d != 0xffff }
 func LessCandidate(a, b Candidate, tolerance uint16, hasPriority bool) bool {
 	if a.Cooled != b.Cooled {
 		return !a.Cooled
+	}
+	if a.Avoided != b.Avoided {
+		return !a.Avoided
 	}
 	if a.Suspected != b.Suspected {
 		return !a.Suspected
@@ -481,6 +501,13 @@ func Record(e Event) bool {
 		return false
 	}
 
+	// p: unstable freeze. A success proves the link works and ends it;
+	// failures during the freeze do not accumulate, cool, or drop pins.
+	unstable := unstableLocked(e.Time)
+	if unstable && !e.Failed && !e.Stalled {
+		clearUnstableLocked()
+		unstable = false
+	}
 	k := key(e.Group, e.Node)
 	a := nodes[k]
 	if a == nil {
@@ -493,7 +520,7 @@ func Record(e Event) bool {
 	a.decayLocked(e.Time)
 	a.connections++
 	a.lastSeen = e.Time
-	if e.Failed && !remoteTarget {
+	if e.Failed && !remoteTarget && !unstable {
 		a.failures++
 		// NoteFailure (sync, at dial time) may already have set the cooldown
 		// for this same failure; do not escalate twice for one event.
@@ -501,7 +528,7 @@ func Record(e Event) bool {
 			a.consecFails++
 			a.cooldownUntil = e.Time.Add(cooldownFor(a.consecFails))
 		}
-	} else if !e.Stalled {
+	} else if !e.Stalled && !e.Failed {
 		a.successes++
 		a.consecFails = 0
 		a.consecStalls = 0
@@ -517,7 +544,7 @@ func Record(e Event) bool {
 		a.consecStalls++
 		// Require 2 consecutive real 0-byte stalls before hard-cooling a node,
 		// preventing a single transient connection from knocking out a healthy node.
-		if a.consecStalls >= 2 {
+		if a.consecStalls >= 2 && !unstable {
 			a.cooldownUntil = e.Time.Add(cooldownOn)
 		}
 	}
@@ -565,7 +592,7 @@ func Record(e Event) bool {
 	}
 	// failure drops every site-memory pin pointing at the failed node for
 	// this group + host/suffix/ASN, so it cannot be re-pinned by stale memory.
-	if e.Failed && !remoteTarget && e.Host != "" {
+	if e.Failed && !remoteTarget && !unstable && e.Host != "" {
 		for _, sk := range SiteKeys(e.Host, e.ASN) {
 			mk := siteMapKey(e.Group, sk)
 			if old, ok := sites[mk]; ok && old.node == e.Node {
@@ -577,6 +604,9 @@ func Record(e Event) bool {
 		pruneSitesLocked(e.Time)
 	}
 	markDirty()
+	if unstable && e.Failed {
+		return false
+	}
 	return e.Failed
 }
 
@@ -893,7 +923,7 @@ func bestPeerLocked(group, exclude string, now time.Time) (string, float64, bool
 		if a.group != group || a.node == exclude || len(a.firstByte) < exploreMinSamples {
 			continue
 		}
-		if now.Before(a.cooldownUntil) {
+		if now.Before(a.cooldownUntil) || avoidedLocked(group, a.node) {
 			continue
 		}
 		if med := median(a.firstByte); med > 0 && (best == "" || med < bestMed) {
@@ -922,17 +952,24 @@ func slowGapMs(peerMed float64, tolerance uint16) float64 {
 // Anti ping-pong: medians (own >=5 samples, peer >=3), 5-record streak,
 // one release per node per 10m.
 func NoteSlowPin(group, node string, tolerance uint16) bool {
+	return NoteSlowPinSite(group, node, "", tolerance)
+}
+
+func NoteSlowPinSite(group, node, site string, tolerance uint16) bool {
 	if !enabled.Load() {
 		return false
 	}
 	now := time.Now()
 	mu.Lock()
 	defer mu.Unlock()
+	if unstableLocked(now) {
+		return false
+	}
 	a := nodes[key(group, node)]
 	if a == nil || len(a.firstByte) < 5 {
 		return false
 	}
-	_, peerMed, ok := bestPeerLocked(group, node, now)
+	peer, peerMed, ok := bestPeerLocked(group, node, now)
 	if !ok || median(a.firstByte)-peerMed <= slowGapMs(peerMed, tolerance) {
 		a.slowStreak = 0
 		return false
@@ -943,6 +980,7 @@ func NoteSlowPin(group, node string, tolerance uint16) bool {
 	}
 	a.slowStreak = 0
 	a.lastPinRel = now
+	logDecisionLocked(Decision{Time: now, Group: group, Site: site, From: node, To: peer, Reason: ReasonSlowPinRelease})
 	for mk, sm := range sites {
 		if sm.node == node && strings.HasPrefix(mk, group+"\x00") {
 			delete(sites, mk)
@@ -958,6 +996,10 @@ func NoteSlowPin(group, node string, tolerance uint16) bool {
 // alone does not tilt traffic while stored weights still rank the slow
 // winner first.
 func FasterPeer(group, incumbent string, tolerance uint16, names []string) string {
+	return FasterPeerSite(group, incumbent, "", tolerance, names)
+}
+
+func FasterPeerSite(group, incumbent, site string, tolerance uint16, names []string) string {
 	if !enabled.Load() || incumbent == "" {
 		return ""
 	}
@@ -974,6 +1016,7 @@ func FasterPeer(group, incumbent string, tolerance uint16, names []string) strin
 	}
 	for _, n := range names {
 		if n == peer {
+			logDecisionLocked(Decision{Time: now, Group: group, Site: site, From: incumbent, To: peer, Reason: ReasonFasterPeer})
 			return peer
 		}
 	}
@@ -990,6 +1033,10 @@ func FasterPeer(group, incumbent string, tolerance uint16, names []string) strin
 // normal dial-failure path, a successful one builds its sample count
 // until it qualifies as a peer for FasterPeer/NoteSlowPin.
 func ExplorePick(group, incumbent string, incumbentDelay, tolerance uint16, cands []Candidate) string {
+	return ExplorePickSite(group, incumbent, "", incumbentDelay, tolerance, cands)
+}
+
+func ExplorePickSite(group, incumbent, site string, incumbentDelay, tolerance uint16, cands []Candidate) string {
 	if !enabled.Load() {
 		return ""
 	}
@@ -1005,7 +1052,7 @@ func ExplorePick(group, incumbent string, incumbentDelay, tolerance uint16, cand
 	}
 	best, bestDelay := "", uint16(0)
 	for _, c := range cands {
-		if c.Name == incumbent || c.Cooled || !delayKnown(c.Delay) {
+		if c.Name == incumbent || c.Cooled || c.Avoided || avoidedLocked(group, c.Name) || !delayKnown(c.Delay) {
 			continue
 		}
 		if a := nodes[key(group, c.Name)]; a != nil {
@@ -1029,6 +1076,7 @@ func ExplorePick(group, incumbent string, incumbentDelay, tolerance uint16, cand
 	}
 	if best != "" {
 		exploreAt[group] = now
+		logDecisionLocked(Decision{Time: now, Group: group, Site: site, From: incumbent, To: best, Reason: ReasonExplore})
 	}
 	return best
 }
@@ -1049,6 +1097,7 @@ type NodeMetrics struct {
 	ThroughputMedMbps float64   `json:"throughputMedianMbps"`
 	PeakDownMbps      float64   `json:"peakDownMbps"`
 	InCooldown        bool      `json:"inCooldown"`
+	Avoided           bool      `json:"avoided"`
 	LastSeen          time.Time `json:"lastSeen"`
 }
 
@@ -1069,7 +1118,7 @@ func Metrics() map[string]any {
 			FirstByteMedMs: median(a.firstByte), BurstMedMs: median(a.burst),
 			BurstSamples: len(a.burst), JitterMs: jitterMs(a.firstByte),
 			ThroughputMedMbps: median(a.throughput), PeakDownMbps: a.peakDownMbps,
-			InCooldown: now.Before(a.cooldownUntil), LastSeen: a.lastSeen,
+			InCooldown: now.Before(a.cooldownUntil), Avoided: avoidedLocked(a.group, a.node), LastSeen: a.lastSeen,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -1083,7 +1132,8 @@ func Metrics() map[string]any {
 		"retryEnabled": RetryEnabled(), "retries": retries.Load(),
 		"retrySuccess": retrySuccess.Load(), "lossPenaltyMs": LossPenaltyMs(),
 		"stallSeconds": StallSeconds(), "totalEvents": events,
-		"nodes": out, "kicks": append([]KickAudit(nil), kicks...),
+		"networkUnstable": unstableLocked(now),
+		"nodes":           out, "kicks": append([]KickAudit(nil), kicks...),
 	}
 }
 
@@ -1133,6 +1183,10 @@ func Reset() {
 	nodes, sites = map[string]*nodeAgg{}, map[string]siteMem{}
 	exploreAt = map[string]time.Time{}
 	recentPick = map[string]pickMem{}
+	decisions = decisions[:0]
+	avoided = map[string]bool{}
+	failMarks = nil
+	unstableUntil = time.Time{}
 	events = 0
 	retries.Store(0)
 	retrySuccess.Store(0)

@@ -846,3 +846,148 @@ func TestOVersionBurstWindow(t *testing.T) {
 		}
 	}
 }
+
+func TestPVersionDecisionsGateAvoid(t *testing.T) {
+	Reset()
+	Configure(true, false, true, 8, 0)
+
+	// --- network gate: 2 distinct failures cool normally, 3rd trips ---
+	NoteFailure("G1", "node-a")
+	NoteFailure("G2", "node-b")
+	if NetworkUnstable() {
+		t.Fatal("unstable after only 2 distinct failures")
+	}
+	if !InCooldown("G1", "node-a") {
+		t.Fatal("first failure should cool")
+	}
+	NoteFailure("G1", "node-c") // 3rd distinct within 10s, cross-group
+	if !NetworkUnstable() {
+		t.Fatal("gate did not trip on 3 distinct nodes")
+	}
+	if InCooldown("G1", "node-c") {
+		t.Fatal("tripping failure must be frozen, not cooled")
+	}
+	// during freeze: no new cooldown, no failure accumulation, verdict false
+	NoteFailure("G1", "node-d")
+	if InCooldown("G1", "node-d") {
+		t.Fatal("frozen failure cooled node-d")
+	}
+	if Record(Event{Group: "G1", Node: "node-d", Host: "example.org", Failed: true, Error: "timeout"}) {
+		t.Fatal("frozen Record verdict must be false (no weight cut / pin drop)")
+	}
+	for _, n := range Metrics()["nodes"].([]NodeMetrics) {
+		if n.Node == "node-d" && n.Failures != 0 {
+			t.Fatalf("frozen failures accumulated: %+v", n)
+		}
+	}
+	if Metrics()["networkUnstable"] != true {
+		t.Fatal("metrics networkUnstable missing")
+	}
+	// slow-pin release frozen too
+	if NoteSlowPin("G1", "node-a", 100) {
+		t.Fatal("slow pin release during unstable")
+	}
+	// success recovers
+	NoteDialSuccess()
+	if NetworkUnstable() {
+		t.Fatal("success did not clear unstable")
+	}
+	NoteFailure("G1", "node-d")
+	if !InCooldown("G1", "node-d") {
+		t.Fatal("post-recovery failure should cool")
+	}
+	// expiry recovers
+	mu.Lock()
+	unstableUntil = time.Now().Add(-time.Second)
+	mu.Unlock()
+	if NetworkUnstable() {
+		t.Fatal("expired unstable still active")
+	}
+	// same node repeated does not trip (distinct only)
+	Reset()
+	NoteFailure("G", "node-a")
+	NoteFailure("G", "node-a")
+	NoteFailure("G", "node-a")
+	if NetworkUnstable() {
+		t.Fatal("same-node repeats tripped gate")
+	}
+	// remote-target errors never feed the gate
+	Reset()
+	for _, n := range []string{"node-a", "node-b", "node-c"} {
+		NoteDialError("G", n, "remote error: open connection to 1.2.3.4:443: i/o timeout")
+	}
+	if NetworkUnstable() {
+		t.Fatal("remote errors tripped gate")
+	}
+
+	// --- decisions log: reasons, order, cap ---
+	Reset()
+	NoteFailure("G", "node-a") // fail_cooldown
+	NoteRetrySwitch("G", "example.org", "node-a", "node-b", true)
+	AddAvoid("G", "node-b")
+	ds := Decisions(100)
+	if len(ds) != 3 || ds[0].Reason != ReasonAvoid || ds[1].Reason != ReasonRetrySwitch || ds[2].Reason != ReasonFailCooldown {
+		t.Fatalf("decisions order/reasons wrong: %+v", ds)
+	}
+	if ds[1].From != "node-a" || ds[1].To != "node-b" || ds[1].Site != "example.org" {
+		t.Fatalf("retry decision fields wrong: %+v", ds[1])
+	}
+	for i := 0; i < 300; i++ {
+		AddAvoid("G", "node-"+string(rune('a'+i%26))+string(rune('0'+i/26)))
+	}
+	if got := len(Decisions(0)); got != decisionCap {
+		t.Fatalf("decision ring cap=%d want %d", got, decisionCap)
+	}
+
+	// --- avoidance: group/global, selection skip, fallback ranking ---
+	Reset()
+	AddAvoid("G", "node-a")
+	if !IsAvoided("G", "node-a") || IsAvoided("H", "node-a") {
+		t.Fatal("group avoid scope wrong")
+	}
+	AddAvoid("", "node-b")
+	if !IsAvoided("H", "node-b") {
+		t.Fatal("global avoid wrong")
+	}
+	// LessCandidate: avoided loses to non-avoided even if faster/proven
+	fastAvoided := Candidate{Name: "node-a", Delay: 50, Avoided: true, Proven: true}
+	slowOK := Candidate{Name: "node-c", Delay: 500, Proven: true}
+	if LessCandidate(fastAvoided, slowOK, 100, false) || !LessCandidate(slowOK, fastAvoided, 100, false) {
+		t.Fatal("avoided candidate must rank behind non-avoided")
+	}
+	// all avoided: ranking still orders among themselves (fallback usable)
+	otherAvoided := Candidate{Name: "node-b", Delay: 300, Avoided: true, Proven: true}
+	if !LessCandidate(fastAvoided, otherAvoided, 100, false) {
+		t.Fatal("all-avoided fallback ordering broken")
+	}
+	// ExplorePick skips avoided
+	for i := 0; i < 5; i++ {
+		Record(Event{Group: "G", Node: "node-slow", Host: "example.org", FirstByteMs: 600, UploadBytes: 1, DownloadBytes: 1000, DurationMs: 1000})
+	}
+	cands := []Candidate{{Name: "node-a", Delay: 50}, {Name: "node-new", Delay: 80}}
+	if got := ExplorePick("G", "node-slow", 600, 100, cands); got != "node-new" {
+		t.Fatalf("ExplorePick=%q want node-new (node-a avoided)", got)
+	}
+	// metrics avoided flag
+	found := false
+	for _, n := range Metrics()["nodes"].([]NodeMetrics) {
+		if n.Node == "node-slow" {
+			found = true
+			if n.Avoided {
+				t.Fatal("node-slow wrongly avoided")
+			}
+		}
+	}
+	if !found {
+		t.Fatal("node-slow missing from metrics")
+	}
+	// remove / clear all
+	RemoveAvoid("G", "node-a")
+	if IsAvoided("G", "node-a") {
+		t.Fatal("remove avoid failed")
+	}
+	RemoveAvoid("", "")
+	if len(AvoidList()) != 0 || IsAvoided("H", "node-b") {
+		t.Fatal("clear-all avoid failed")
+	}
+}

@@ -40,6 +40,11 @@ Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支�
 - 失败/连接计数时间衰减（j 版）：failures 半衰期 6h、connections 半衰期 24h（失败忘得更快，闲置节点失败率真降；等比衰减保比例无用），加载时按 lastSeen 距今先衰减；硬冷却/consecFails 不衰减。sites 上限 500 条 LRU 淘汰、nodes 上限 256、持久化样本每节点 32，落盘与加载都执行上限。
 - `Record()`/`NoteFailure()` 变更置 dirty，后台每 5 分钟原子落盘（`.tmp`+rename）护闪存；k 版起 `executor.Shutdown()` 优雅退出时 Flush 一次；`SetPersistEnabled/SetPersistPath` 为开关/路径注入。
 
+### 7. 决策日志 / 网络质量门控 / 临时避让（p 版）
+- Smart Decisions：内存环形队列 256 条记录关键决策 {time,group,site,from,to,reason}，reason 枚举 slow_pin_release/faster_peer/explore/fail_cooldown/retry_switch/avoid/net_unstable；`GET /smartselect/decisions?limit=100` 倒序只读，不落盘；相同决策 10s 内去重防选路类决策刷爆环。
+- 网络质量门控：10s 窗口内跨组 >=3 个不同节点入口拨号失败（remote error 已剔除）判定本地宽带闪断，冻结学习 30s——暂停 failures/consecFails 累加与新硬冷却、不删站点/unwrap pin、不触发慢 pin 释放、Record 失败判定返回 false 不砍权重；metrics 新增 `networkUnstable`。30s 到期或任意拨号成功自动恢复。触发门控的那次失败本身也冻结。
+- 临时避让：纯内存集合（group+node 或全局 node，重启清空、不落盘），选路 filterProxies/LessCandidate/FasterPeer/ExplorePick 跳过被避让节点，全组无其他可用时兜底放行且不记失败；API `GET/POST/DELETE /smartselect/avoid`（DELETE 全空清空全部），metrics 节点新增 `avoided`。
+
 ## 部署（OpenWrt + OpenClash）
 - 编译：Go 1.26，`CGO_ENABLED=0 GOAMD64=v1 go build -tags with_gvisor`，linux-amd64。
 - OpenClash 每次重启把 `/etc/openclash/clash` 软链重置回 `core/clash_meta`，魔改内核必须装到 `core/clash_meta` 位置，只切软链无效。
@@ -55,6 +60,11 @@ Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支�
 5. 选节点问题不许以「关 Smart 覆写」代替修内核。
 
 ## 更新日志
+
+### lingxi-20261221p（2026-12-21，决策日志 + 网络质量门控 + 临时避让）
+- 三项全通用、收敛 smartselect 层（新文件 component/smartselect/p.go + smart.go/route 钩子），零协议层修改。①决策日志环 256，reason 七枚举，GET /smartselect/decisions?limit=100 倒序不落盘，相同决策 10s 去重（实测 faster_peer 每连接触发会刷环）。②网络门控：10s 跨组 >=3 不同节点入口拨号失败（remote error 剔除、同节点重复不计）冻结 30s，期间不累 failures/consecFails、不新冷却、不删 pin、不慢 pin 释放、Record 判定 false；任意拨号成功或到期恢复；metrics networkUnstable。③临时避让内存集合 group+node/全局，filterProxies/LessCandidate/FasterPeer/ExplorePick 跳过、全组兜底放行，GET/POST/DELETE /smartselect/avoid，metrics avoided。
+- 验证：新增单测 TestPVersionDecisionsGateAvoid（2 节点不触发/3 节点跨组触发且触发者不冷却/冻结期不累失败不冷却慢 pin 不释放/成功与到期恢复/同节点重复与 remote error 不触发；决策顺序字段与环封顶 256；避让 group/全局作用域、LessCandidate 避让垫底且全避让可排序兜底、ExplorePick 跳避让、删除/清空）；go test ./component/smartselect/... 全过，vet 三包通过。部署 core/clash_meta 重启，/version=lingxi-20261221p（-v 含 smart），decisions 实测有 faster_peer 记录、avoid POST/GET/DELETE 往返正常且已清、metrics networkUnstable=false/avoided 字段在，chatgpt 200、gstatic 204，kick 关，机上无备份/tmp 残留。
+
 
 ### lingxi-20261221o（2026-12-21，burst 窗口上限）
 - 问题（n 版 2047 条实测）：空闲长连接（Telegram/WebSocket/HTTP2 keep-alive）挂着慢慢滴满 512KB，把空闲时长记成 burstMs——洛杉矶抗抖 1245381ms（20.7 分钟）、三毛香港-2 39003ms、新加坡-2 27513ms、日本-1 24838ms。凑满 3 条即误判拉流极慢吃满 300ms 惩罚。
