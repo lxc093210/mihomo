@@ -11,7 +11,7 @@ Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支�
 - 性能开销小，连接结束时记录，不阻塞拨号路径。
 
 ### 2. 智选评分进 smart 组权重
-- 抖动惩罚封顶 20ms；丢包惩罚默认 1% ≈ +12.8ms，可配 `smartselect-loss-penalty-ms`（Surge 约 50，默认不改）。
+- 抖动惩罚封顶 20ms；丢包惩罚默认 1% ≈ +12.8ms，可配 `smartselect-loss-penalty-ms`（Surge 约 50，默认不改）。k 版起衰减真实失败率（connections>=3）与上游重传率取 max 一并进惩罚；延迟因子 Exp(-eff/800) 占权重 0.4。
 - 冷却期禁止带宽加分抵扣；被动带宽加分收窄并带时间衰减。
 - 站点记忆：精确域名、域名后缀、ASN（prefer-asn 开时）三级记忆好用节点并加分（权重 1/0.7/0.5），慢传输同站自比免责；节点失败时三级 pin 一并删除。
 - 不依赖 LightGBM（`uselightgbm: false`），评分可解释、可审计。
@@ -36,7 +36,7 @@ Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支�
 - 节点聚合（首字节样本/峰值/成功数/未过期冷却）与三级站点记忆落盘 `smartselect_state.json`（`constant.Path.Resolve`，路由器即 `/etc/openclash/smartselect_state.json`），重启不再冷启动重积累；不存原始事件 ring 与 kicks，文件几十 KB 级。
 - 首次 `Configure()` 且 enabled 时 `sync.Once` 加载一次，丢弃 >24h 未活跃节点、>6h 站点记忆与已过期冷却；文件缺失/损坏静默忽略不影响启动。
 - 失败/连接计数时间衰减（j 版）：failures 半衰期 6h、connections 半衰期 24h（失败忘得更快，闲置节点失败率真降；等比衰减保比例无用），加载时按 lastSeen 距今先衰减；硬冷却/consecFails 不衰减。sites 上限 500 条 LRU 淘汰、nodes 上限 256、持久化样本每节点 32，落盘与加载都执行上限。
-- `Record()`/`NoteFailure()` 变更置 dirty，后台每 5 分钟原子落盘（`.tmp`+rename）护闪存；`Flush()` 供测试/优雅退出，`SetPersistEnabled/SetPersistPath` 为开关/路径注入。
+- `Record()`/`NoteFailure()` 变更置 dirty，后台每 5 分钟原子落盘（`.tmp`+rename）护闪存；k 版起 `executor.Shutdown()` 优雅退出时 Flush 一次；`SetPersistEnabled/SetPersistPath` 为开关/路径注入。
 
 ## 部署（OpenWrt + OpenClash）
 - 编译：Go 1.26，`CGO_ENABLED=0 GOAMD64=v1 go build -tags with_gvisor`，linux-amd64。
@@ -53,6 +53,10 @@ Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支�
 5. 选节点问题不许以「关 Smart 覆写」代替修内核。
 
 ## 更新日志
+
+### alpha-smartselect-20261221k（2026-12-21，五条审查修复）
+- 逐条对照源码核实全部属实。①衰减失败率接入选路：`AdjustWeight` 持锁 `decayLocked`，connections>=3 时取 max(上游 TCP 重传 LossRate, 衰减真实失败率) 进 lossPenalty（重叠不双罚，remote error/ws 正常关闭已在 Record 过滤）。②sites 补 `DownloadBytes>0`；同节点 score 改 EMA（0.7 旧+0.3 新），单次极值不再锁死 1 小时、持续变慢可被更快节点接管。③站点三级权重按 key 前缀 host 1.0/suffix 0.7/asn 0.5，不再按下标（2 段域名 asn 曾错得 0.7）。④延迟区分度：Exp 尺度 1500→800、factor 占比 0.3→0.4；演算 168 vs 425ms 权重差 0.042→0.089、80 vs 232ms 0.027→0.063，快节点能跑赢 BaseWeight 惯性，上游 EMA+站点加分保留防乒乓。⑤`hub/executor.Shutdown()` 加 1 行 `smartselect.Flush()` 优雅退出落盘（包外最小钩子）；Record/NoteFailure 新增节点超 nodeCap 同步 prune。
+- 验证：新增单测 `TestKVersionFixes` 覆盖五条（50% 衰减失败率压权重、<3 连接不罚、0 字节不写 sites、EMA 衰减后快节点接管、asn 前缀 0.5、两组延迟差达标、nodes 封顶）；`go test ./component/smartselect/...` 全过，vet 三包通过。部署 core/clash_meta 重启，`/version`=`alpha-smartselect-20261221k`，metrics 正常 kick 关，chatgpt 200、gstatic 204，机上无备份/tmp 残留。
 
 ### 已重装（2026-12-21 09:28，用户决定再优化一周观察）
 - 用户令把魔改内核装回去再优化一周。j 版 `alpha-smartselect-20261220j` 重新装入 `core/clash_meta`（本地 Go 1.26 重编验证版本串，部署包经文件存储中转、路由器 wget 拉取，机上无备份残留），Smart 覆写重开：smart_enable=1、core_type=Smart、auto_smart_switch=1（url-test 组转 smart 的开关，此前即为开）、LightGBM 关、数据收集关、容差 100、ASN 优先关。订阅、分流未改，踢断仍关。

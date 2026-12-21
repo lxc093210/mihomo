@@ -517,3 +517,73 @@ func itoa(i int) string {
 	}
 	return s
 }
+
+func TestKVersionFixes(t *testing.T) {
+	Reset()
+	Configure(true, false, true, 8, 0)
+	now := time.Now()
+	// 1: decayed failure rate enters AdjustWeight (connections>=3), max not sum
+	a := &nodeAgg{group: "G", node: "flaky", connections: 10, failures: 5, lastSeen: now, lastDecay: now}
+	nodes[key("G", "flaky")] = a
+	flaky := AdjustWeight(ScoreInput{Group: "G", Node: "flaky", BaseWeight: 0.8, LatencyMs: 150})
+	clean := AdjustWeight(ScoreInput{Group: "G", Node: "clean", BaseWeight: 0.8, LatencyMs: 150})
+	if flaky >= clean-0.05 {
+		t.Fatalf("50%% decayed failure rate must hurt weight: flaky %.4f clean %.4f", flaky, clean)
+	}
+	// <3 connections: no failure-rate penalty yet
+	b := &nodeAgg{group: "G", node: "new", connections: 2, failures: 2, lastSeen: now, lastDecay: now}
+	nodes[key("G", "new")] = b
+	if got := AdjustWeight(ScoreInput{Group: "G", Node: "new", BaseWeight: 0.8, LatencyMs: 150}); got != clean {
+		t.Fatalf("connections<3 must not penalize: %.4f vs %.4f", got, clean)
+	}
+	// 2a: 0-byte download must not write site memory
+	Reset()
+	Record(Event{Time: now, Group: "G", Node: "zero", Host: "a.example.com", FirstByteMs: 10, DownloadBytes: 0})
+	if len(sites) != 0 {
+		t.Fatalf("0-byte download wrote site memory: %v", sites)
+	}
+	// 2b: same-node EMA, freak sample decays instead of locking
+	Record(Event{Time: now, Group: "G", Node: "A", Host: "a.example.com", FirstByteMs: 10, DownloadBytes: 1000})
+	mk := siteMapKey("G", "host:a.example.com")
+	s0 := sites[mk].score
+	for i := 1; i <= 5; i++ {
+		Record(Event{Time: now.Add(time.Duration(i) * time.Minute), Group: "G", Node: "A", Host: "a.example.com", FirstByteMs: 900, DownloadBytes: 1000})
+	}
+	if sites[mk].score >= s0-0.2 {
+		t.Fatalf("EMA must decay freak score: %.3f -> %.3f", s0, sites[mk].score)
+	}
+	// faster other node can now take over within the hour
+	Record(Event{Time: now.Add(6 * time.Minute), Group: "G", Node: "B", Host: "a.example.com", FirstByteMs: 100, DownloadBytes: 1000})
+	if sites[mk].node != "B" {
+		t.Fatalf("faster node must take pin, got %s", sites[mk].node)
+	}
+	// 3: scale by prefix (2-label host: asn at index1 still 0.5)
+	if siteScaleFor("host:google.com") != 1 || siteScaleFor("suffix:google.com") != 0.7 || siteScaleFor("asn:15169") != 0.5 {
+		t.Fatal("site scale prefix mapping wrong")
+	}
+	keys := SiteKeys("google.com", "15169")
+	if len(keys) != 2 || keys[1] != "asn:15169" || siteScaleFor(keys[1]) != 0.5 {
+		t.Fatalf("2-label keys/scale wrong: %v", keys)
+	}
+	// 4: latency discrimination 168 vs 425 gap at least ~0.08
+	Reset()
+	fast := AdjustWeight(ScoreInput{Group: "G", Node: "f", BaseWeight: 0.8, LatencyMs: 168})
+	slow := AdjustWeight(ScoreInput{Group: "G", Node: "s", BaseWeight: 0.8, LatencyMs: 425})
+	if fast-slow < 0.08 {
+		t.Fatalf("168 vs 425 gap too small: %.4f", fast-slow)
+	}
+	f80 := AdjustWeight(ScoreInput{Group: "G", Node: "f2", BaseWeight: 0.8, LatencyMs: 80})
+	s232 := AdjustWeight(ScoreInput{Group: "G", Node: "s2", BaseWeight: 0.8, LatencyMs: 232})
+	if f80-s232 < 0.055 {
+		t.Fatalf("80 vs 232 gap too small: %.4f", f80-s232)
+	}
+	// 5: Record new nodes prunes beyond nodeCap
+	Reset()
+	for i := 0; i < nodeCap+20; i++ {
+		Record(Event{Time: now.Add(time.Duration(i) * time.Second), Group: "G", Node: "n" + itoa(i),
+			Host: "h.com", FirstByteMs: 100, DownloadBytes: 1000})
+	}
+	if len(nodes) > nodeCap {
+		t.Fatalf("nodes=%d exceeds cap %d", len(nodes), nodeCap)
+	}
+}

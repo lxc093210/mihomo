@@ -269,8 +269,11 @@ func NoteFailure(group, node string) {
 	k := key(group, node)
 	a := nodes[k]
 	if a == nil {
-		a = &nodeAgg{group: group, node: node}
+		a = &nodeAgg{group: group, node: node, lastSeen: now}
 		nodes[k] = a
+		if len(nodes) > nodeCap {
+			pruneNodesLocked(now)
+		}
 	}
 	a.decayLocked(now)
 	a.consecFails++
@@ -427,8 +430,11 @@ func Record(e Event) {
 	k := key(e.Group, e.Node)
 	a := nodes[k]
 	if a == nil {
-		a = &nodeAgg{group: e.Group, node: e.Node}
+		a = &nodeAgg{group: e.Group, node: e.Node, lastSeen: e.Time}
 		nodes[k] = a
+		if len(nodes) > nodeCap {
+			pruneNodesLocked(e.Time)
+		}
 	}
 	a.decayLocked(e.Time)
 	a.connections++
@@ -477,11 +483,20 @@ func Record(e Event) {
 	// site memory: exact host, domain suffix and ASN (when known) all
 	// remember the node that served them well, scoped per group so smart
 	// groups do not overwrite each other's pins.
-	if e.Host != "" && !e.Failed && !e.Stalled && e.FirstByteMs > 0 {
+	if e.Host != "" && !e.Failed && !e.Stalled && e.FirstByteMs > 0 && e.DownloadBytes > 0 {
 		score := 1000.0 / (1000.0 + float64(e.FirstByteMs))
 		for _, sk := range SiteKeys(e.Host, e.ASN) {
 			mk := siteMapKey(e.Group, sk)
-			if old, ok := sites[mk]; !ok || score >= old.score || e.Time.Sub(old.at) > time.Hour {
+			old, ok := sites[mk]
+			switch {
+			case !ok || e.Time.Sub(old.at) > time.Hour:
+				sites[mk] = siteMem{node: e.Node, score: score, at: e.Time}
+			case old.node == e.Node:
+				// EMA: one freak-fast sample must not lock the pin for an
+				// hour; sustained slowness decays the score so a faster
+				// node can take over.
+				sites[mk] = siteMem{node: e.Node, score: old.score*0.7 + score*0.3, at: e.Time}
+			case score >= old.score:
 				sites[mk] = siteMem{node: e.Node, score: score, at: e.Time}
 			}
 		}
@@ -578,6 +593,20 @@ type ScoreInput struct {
 	Failed            bool
 }
 
+// siteScaleFor weights site memory by key specificity, by prefix not by
+// slice index (a 2-label host has no suffix: key, so asn: sits at index 1
+// and must still get 0.5, not 0.7).
+func siteScaleFor(sk string) float64 {
+	switch {
+	case strings.HasPrefix(sk, "host:"):
+		return 1.0
+	case strings.HasPrefix(sk, "suffix:"):
+		return 0.7
+	default: // asn:
+		return 0.5
+	}
+}
+
 // AdjustWeight blends the stock weight with the explainable smartselect
 // formula. When disabled it returns BaseWeight unchanged (one-key rollback).
 func AdjustWeight(in ScoreInput) float64 {
@@ -587,10 +616,14 @@ func AdjustWeight(in ScoreInput) float64 {
 	now := time.Now()
 	mu.Lock()
 	a := nodes[key(in.Group, in.Node)]
-	var fbMed, jit, peak float64
+	var fbMed, jit, peak, decayedFailRate float64
 	var peakAt, cooldownUntil time.Time
 	var stalls int64
 	if a != nil {
+		a.decayLocked(now)
+		if a.connections >= 3 {
+			decayedFailRate = a.failures / a.connections
+		}
 		fbMed = median(a.firstByte)
 		jit = jitterMs(a.firstByte)
 		peak, peakAt, cooldownUntil, stalls = a.peakDownMbps, a.peakAt, a.cooldownUntil, a.stalls
@@ -598,13 +631,10 @@ func AdjustWeight(in ScoreInput) float64 {
 	var site siteMem
 	hasSite := false
 	siteScale := 1.0
-	for i, sk := range SiteKeys(in.Host, in.ASN) {
+	for _, sk := range SiteKeys(in.Host, in.ASN) {
 		if v, ok := sites[siteMapKey(in.Group, sk)]; ok {
 			site, hasSite = v, true
-			siteScale = []float64{1, 0.7, 0.5}[i]
-			if i > 2 {
-				siteScale = 0.5
-			}
+			siteScale = siteScaleFor(sk)
 			break
 		}
 	}
@@ -621,15 +651,24 @@ func AdjustWeight(in ScoreInput) float64 {
 	// (default 1% loss ~= +12.8ms; smartselect-loss-penalty-ms can raise
 	// it to Surge's ~50ms per 1%)
 	jitterPenalty := math.Min(jit, 20)
-	lossPenalty := in.LossRate * LossPenaltyMs() * 100
+	// Loss input is upstream TCP-retransmission EMA; decayedFailRate is
+	// smartselect's real connection failure rate (remote-error / normal-
+	// close already filtered in Record). They overlap on a dying node, so
+	// take the max instead of summing: no double penalty, but a node that
+	// fails connections without retransmits still pays.
+	lossRate := math.Max(in.LossRate, decayedFailRate)
+	lossPenalty := lossRate * LossPenaltyMs() * 100
 	eff := lat + jitterPenalty + lossPenalty
-	factor := math.Exp(-eff / 1500.0) // 0..1, same scale family as stock
+	// k: scale 1500->800 and share 0.3->0.4. 168 vs 425ms weight gap
+	// 0.042->0.089, 80 vs 232ms 0.027->0.063: fast nodes can outrun base
+	// inertia, while upstream EMA + site bonus still damp ping-pong.
+	factor := math.Exp(-eff / 800.0)
 
 	w := in.BaseWeight
 	if w <= 0 {
 		w = factor * 0.6 // cold node: usable but below proven nodes
 	} else {
-		w = w*0.7 + factor*0.3
+		w = w*0.6 + factor*0.4
 	}
 
 	// passive bandwidth bonus, narrowed + decayed; zero during cooldown
