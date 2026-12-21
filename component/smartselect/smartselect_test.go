@@ -587,3 +587,53 @@ func TestKVersionFixes(t *testing.T) {
 		t.Fatalf("nodes=%d exceeds cap %d", len(nodes), nodeCap)
 	}
 }
+
+func TestLVersionFixes(t *testing.T) {
+	Reset()
+	Configure(true, false, true, 8, 0)
+	// healthy node with history
+	for i := 0; i < 4; i++ {
+		if Record(Event{Group: "G", Node: "A", Host: "v.com", FirstByteMs: 120,
+			UploadBytes: 1000, DownloadBytes: 5 << 20, PeakDownMbps: 80, DurationMs: 2000}) {
+			t.Fatal("success must not be real failure")
+		}
+	}
+	base := AdjustWeight(ScoreInput{Group: "G", Node: "A", Host: "v.com", BaseWeight: 0.8, LatencyMs: 120})
+	// normal close: verdict false, weight not cut to 0.05 floor
+	if Record(Event{Group: "G", Node: "A", Host: "v.com", Failed: true,
+		DownloadBytes: 4986, FirstByteMs: 130, Error: "ws closed: 1000"}) {
+		t.Fatal("ws closed 1000 with download must not be real failure")
+	}
+	if w := AdjustWeight(ScoreInput{Group: "G", Node: "A", Host: "v.com", BaseWeight: 0.8, LatencyMs: 120, Failed: false}); w <= 0.05 || w < base*0.8 {
+		t.Fatalf("normal close weight cut: base=%.4f w=%.4f", base, w)
+	}
+	// remote target error: verdict false, no cooldown
+	if Record(Event{Group: "G", Node: "A", Host: "dead.com", Failed: true,
+		Error: "remote error: open connection to 1.2.3.4:443: i/o timeout"}) {
+		t.Fatal("remote error must not be real failure")
+	}
+	if InCooldown("G", "A") {
+		t.Fatal("remote error must not cool down")
+	}
+	// real failure: verdict true, weight cut, cooldown
+	if !Record(Event{Group: "G", Node: "A", Host: "v.com", Failed: true,
+		Error: "connect error: dial tcp 1.2.3.4:443: i/o timeout"}) {
+		t.Fatal("dial failure must be real failure")
+	}
+	if w := AdjustWeight(ScoreInput{Group: "G", Node: "A", Host: "v.com", BaseWeight: 0.8, LatencyMs: 120, Failed: true}); w > 0.05 {
+		t.Fatalf("real failure weight must be cut to <=0.05, got %.4f", w)
+	}
+	// disabled: verdict passes through (stock behaviour)
+	Configure(false, false, true, 8, 0)
+	if !Record(Event{Group: "G", Node: "A", Failed: true, DownloadBytes: 100, Error: "ws closed: 1000"}) {
+		t.Fatal("disabled must return raw Failed")
+	}
+	Configure(true, false, true, 8, 0)
+	// watchStall guard: only zero-download stalls may kick
+	if !StallKick(5000, 0) {
+		t.Fatal("up>0 down==0 must be kickable")
+	}
+	if StallKick(5000, 1024) || StallKick(0, 0) {
+		t.Fatal("downloaded or idle long connection must not be kicked")
+	}
+}

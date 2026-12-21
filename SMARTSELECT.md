@@ -54,6 +54,10 @@ Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支�
 
 ## 更新日志
 
+### alpha-smartselect-20261221l（2026-12-21，smart.go 钩子两条修复）
+- 逐条核实属实。①高危：`recordConnectionStats` 给 `AdjustWeight` 传原始 `Failed: err != nil`、`DeleteUnwrapResult` 也以原始 err 为准，normalClose（dl>0 且 ws closed 1000/EOF）与 remoteTarget 虽在 Record 内过滤，权重仍被砍到 0.05、健康 pin 仍被误删。改 `Record()` 返回真实节点故障 bool（过滤后），AdjustWeight 的 Failed 与删 pin 都以返回值为准；disabled 时返回原始 Failed 保持上游行为。Record 唯一外部调用方即此钩子。②隐患：`watchStall` 仅 `StallKick(up,down)=up>0 && down==0`（零首字节停滞）才踢，已有下行的 Keep-Alive/HTTP2/WS 长连接空闲不误杀；kick 仍默认关。
+- 验证：新增单测 `TestLVersionFixes`（normalClose/remote error 判定 false 且权重不砍、无冷却；真拨号失败判定 true 权重 ≤0.05；disabled 透传；StallKick down>0 不踢、down==0 踢）；`go test ./component/smartselect/...` 全过，vet 三包通过。部署 core/clash_meta 重启，`/version`=`alpha-smartselect-20261221l`，metrics 正常 kick 关，chatgpt 200、gstatic 204，机上无备份/tmp 残留。
+
 ### alpha-smartselect-20261221k（2026-12-21，五条审查修复）
 - 逐条对照源码核实全部属实。①衰减失败率接入选路：`AdjustWeight` 持锁 `decayLocked`，connections>=3 时取 max(上游 TCP 重传 LossRate, 衰减真实失败率) 进 lossPenalty（重叠不双罚，remote error/ws 正常关闭已在 Record 过滤）。②sites 补 `DownloadBytes>0`；同节点 score 改 EMA（0.7 旧+0.3 新），单次极值不再锁死 1 小时、持续变慢可被更快节点接管。③站点三级权重按 key 前缀 host 1.0/suffix 0.7/asn 0.5，不再按下标（2 段域名 asn 曾错得 0.7）。④延迟区分度：Exp 尺度 1500→800、factor 占比 0.3→0.4；演算 168 vs 425ms 权重差 0.042→0.089、80 vs 232ms 0.027→0.063，快节点能跑赢 BaseWeight 惯性，上游 EMA+站点加分保留防乒乓。⑤`hub/executor.Shutdown()` 加 1 行 `smartselect.Flush()` 优雅退出落盘（包外最小钩子）；Record/NoteFailure 新增节点超 nodeCap 同步 prune。
 - 验证：新增单测 `TestKVersionFixes` 覆盖五条（50% 衰减失败率压权重、<3 连接不罚、0 字节不写 sites、EMA 衰减后快节点接管、asn 前缀 0.5、两组延迟差达标、nodes 封顶）；`go test ./component/smartselect/...` 全过，vet 三包通过。部署 core/clash_meta 重启，`/version`=`alpha-smartselect-20261221k`，metrics 正常 kick 关，chatgpt 200、gstatic 204，机上无备份/tmp 残留。

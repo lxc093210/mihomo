@@ -1654,7 +1654,7 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	// cooldown blocks bandwidth bonus, site memory). No-op when disabled.
 	// smartselect telemetry first, so a failure's cooldown is already in
 	// effect when the weight below is computed for this same event.
-	smartselect.Record(smartselect.Event{
+	realFailed := smartselect.Record(smartselect.Event{
 		Group: s.Name(), Node: proxyName, Host: metadata.Host, ASN: asnOf(metadata),
 		Network: metadata.NetWork.String(), ConnectMs: connectTime,
 		FirstByteMs: latency, UploadBytes: uploadTotal, DownloadBytes: downloadTotal,
@@ -1665,7 +1665,7 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	calculatedWeight = smartselect.AdjustWeight(smartselect.ScoreInput{
 		Group: s.Name(), Node: proxyName, Host: metadata.Host, ASN: asnOf(metadata),
 		BaseWeight: calculatedWeight, ConnectMs: connectTime,
-		LatencyMs: latency, LossRate: emaLossRate, Failed: err != nil,
+		LatencyMs: latency, LossRate: emaLossRate, Failed: realFailed,
 	})
 
 	// a pinned group and a force-closed connection never reach the host checks, so their
@@ -1706,8 +1706,9 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	// loss needs a second strike; a stall is witnessed by the connection itself, and its
 	// record stays host scoped: it neither closes the target's connections nor drops the pin
 	needsConfirm := blockCode == blockCodeLoss || blockCode == blockCodeStalled
-	if err != nil {
-		// a node that just failed to dial must not stay pinned for this target
+	if realFailed {
+		// a node that just failed to dial must not stay pinned for this target;
+		// normal closes / remote-target errors must not drop a healthy pin
 		s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
 	}
 	if failedBlock || (isDegraded && !needsConfirm) {
@@ -1793,7 +1794,7 @@ func (s *Smart) watchStall(c C.Conn, proxy C.Proxy, metadata *C.Metadata, closed
 			lastGrow = now
 			continue
 		}
-		if up > 0 && now.Sub(lastGrow) >= stall && now.Sub(start) >= stall {
+		if smartselect.StallKick(up, down) && now.Sub(lastGrow) >= stall && now.Sub(start) >= stall {
 			smartselect.RecordKick(smartselect.KickAudit{
 				Group: s.Name(), Node: proxy.Name(), Host: metadata.Host,
 				StallSecs: smartselect.StallSeconds(), Downloaded: down,

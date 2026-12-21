@@ -389,9 +389,13 @@ func isNormalClose(err string) bool {
 }
 
 // Record stores one finished connection. Called on close / dial failure only.
-func Record(e Event) {
+// It returns whether the event is a real node failure: Failed after filtering
+// normal closes (bytes downloaded + ws closed 1000/EOF) and remote-target
+// errors. Callers must use this verdict, not the raw error, for weight cuts
+// and pin deletion. Disabled: returns e.Failed unchanged (stock behaviour).
+func Record(e Event) bool {
 	if !enabled.Load() {
-		return
+		return e.Failed
 	}
 	// A normal close after bytes were downloaded (e.g. WS close 1000 at the
 	// end of a video segment) is not a failure: do not count it, cool the
@@ -424,7 +428,7 @@ func Record(e Event) {
 		// Absolutely neutral: keep the audit event only. Do not count a
 		// connection/failure/success, clear an existing cooldown, or feed
 		// firstByte/throughput/site samples with the target's timeout.
-		return
+		return false
 	}
 
 	k := key(e.Group, e.Node)
@@ -515,6 +519,7 @@ func Record(e Event) {
 		pruneSitesLocked(e.Time)
 	}
 	markDirty()
+	return e.Failed
 }
 
 // SiteKeys returns memory keys from most to least specific: exact host,
@@ -776,6 +781,14 @@ func Events(limit int) []Event {
 		out = append(out, ring[i])
 	}
 	return out
+}
+
+// StallKick reports whether a stalled connection may be kicked: only a
+// zero-first-byte stall (uploaded, nothing downloaded). A connection that
+// already downloaded bytes and went idle is a normal long-lived
+// Keep-Alive/HTTP2/WebSocket connection and must never be kicked.
+func StallKick(up, down int64) bool {
+	return up > 0 && down == 0
 }
 
 func RecordKick(k KickAudit) {
