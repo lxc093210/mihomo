@@ -61,13 +61,20 @@ func logDecisionLocked(d Decision) {
 	// Selection-time decisions (faster_peer) can fire per connection and
 	// interleave across sites, so dedup by (reason,group,from,to) with a
 	// timestamp map (site not part of the key), 15s window (q).
+	// r: faster_peer fires across many group/node pairs and still filled
+	// 96/100 ring slots at 15s; widen its window to 60s so rarer
+	// slow-pin/cooldown/retry decisions survive in the ring longer.
+	window := 15 * time.Second
+	if d.Reason == ReasonFasterPeer {
+		window = 60 * time.Second
+	}
 	dk := d.Reason + "\x00" + d.Group + "\x00" + d.From + "\x00" + d.To
-	if last, ok := decisionDedup[dk]; ok && d.Time.Sub(last) < 15*time.Second {
+	if last, ok := decisionDedup[dk]; ok && d.Time.Sub(last) < window {
 		return
 	}
 	if len(decisionDedup) > 512 {
 		for k, at := range decisionDedup {
-			if d.Time.Sub(at) >= 15*time.Second {
+			if d.Time.Sub(at) >= 60*time.Second {
 				delete(decisionDedup, k)
 			}
 		}

@@ -178,6 +178,7 @@ type nodeAgg struct {
 	peakAt        time.Time
 	lastSeen      time.Time
 	cooldownUntil time.Time
+	cooldownSetAt time.Time // when current cooldown was imposed (r)
 	consecFails   int64
 	consecStalls  int64
 	successes     int64
@@ -350,6 +351,7 @@ func NoteFailure(group, node string) {
 	a.consecFails++
 	a.lastFailNote = now
 	a.cooldownUntil = now.Add(cooldownFor(a.consecFails))
+	a.cooldownSetAt = now
 	a.lastSeen = now
 	logDecisionLocked(Decision{Time: now, Group: group, From: node, Reason: ReasonFailCooldown})
 	markDirty()
@@ -542,12 +544,21 @@ func Record(e Event) bool {
 		if e.Time.Sub(a.lastFailNote) > 10*time.Second {
 			a.consecFails++
 			a.cooldownUntil = e.Time.Add(cooldownFor(a.consecFails))
+			a.cooldownSetAt = e.Time
 		}
 	} else if !e.Stalled && !e.Failed {
 		a.successes++
-		a.consecFails = 0
 		a.consecStalls = 0
-		a.cooldownUntil = time.Time{}
+		// r: only a connection dialed AFTER the cooldown was imposed
+		// (e.g. all-cooled fallback that then succeeded) may lift it.
+		// A pre-existing long connection closing normally seconds later
+		// must not instantly un-cool a node that just failed dialing.
+		connStart := e.Time.Add(-time.Duration(e.DurationMs) * time.Millisecond)
+		if a.cooldownSetAt.IsZero() || connStart.After(a.cooldownSetAt) {
+			a.consecFails = 0
+			a.cooldownUntil = time.Time{}
+			a.cooldownSetAt = time.Time{}
+		}
 		// Decay historical stall count on sustained successes so past stalls
 		// do not permanently dock a recovered node forever.
 		if a.stalls > 0 && a.successes%10 == 0 {
@@ -561,6 +572,7 @@ func Record(e Event) bool {
 		// preventing a single transient connection from knocking out a healthy node.
 		if a.consecStalls >= 2 && !unstable {
 			a.cooldownUntil = e.Time.Add(cooldownOn)
+			a.cooldownSetAt = e.Time
 		}
 	}
 	if e.FirstByteMs > 0 && e.DownloadBytes > 0 {
@@ -1229,6 +1241,7 @@ func RecordKick(k KickAudit) {
 	if a := nodes[key(k.Group, k.Node)]; a != nil {
 		a.stalls++
 		a.cooldownUntil = k.Time.Add(cooldownOn)
+		a.cooldownSetAt = k.Time
 		markDirty()
 	}
 }

@@ -61,6 +61,11 @@ Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支�
 
 ## 更新日志
 
+### lingxi-20261221r（2026-12-21，小补丁：老连接秒解冷却 + faster_peer 去重放宽）
+- ①存量老连接秒解硬冷却（q 版晚高峰实证：Portland Reality 21:48:25 fail_cooldown 应冷 5 分钟，21:49:20 已 cd=false 重新接流）：节点进冷却前已建立的长连接正常关闭走 Record 成功清零 cooldownUntil。改法：nodeAgg 记 cooldownSetAt（NoteFailure/Record 失败/停滞冷却/RecordKick/持久化恢复五处写入）；Record 成功仅当连接建立时刻（e.Time-DurationMs）晚于 cooldownSetAt（冷却后新拨号成功，如全组冷却兜底）才清 cooldownUntil+consecFails，老连接关闭不解封。
+- ②decisions 去重：faster_peer 多组多对每 15s 轮流写仍占环 96/100，窗口 15s→60s（其他 reason 保持 15s），慢 pin/冷却/重试记录留存更久。
+- 验证：新增单测 TestRVersionCooldownAndDedup（老连接关闭不解封且 consecFails 保留、冷却后新连接成功解封清零、faster_peer@30s 抑制/@61s 重记、explore@16s 重记）；两处旧断言按 r 语义改成功事件时间为冷却后拨号；go test smartselect+outboundgroup 全过，vet 三包通过。部署 core/clash_meta 重启，/version=lingxi-20261221r（-v 含 smart），decisions/metrics 正常 networkUnstable=false，chatgpt 200、gstatic 204，kick 关，core 只有 clash_meta、/tmp 无残留。
+
 ### lingxi-20261221q（2026-12-21，三通用 Bug 修复：落点失真 / 拨号超时吞账 / 决策去重）
 - ①慢 pin 释放 & FasterPeer 落点失真（21:05-21:22 实证：IPv6 死节点 alive=False 仍被选落点；东京 SaaS alive 却在 filtered 前 3 外、4 次释放 0 连接落过去）。改法：bestPeerLocked 只从调用方传入的当前存活候选集（AliveForTestUrl 且支持当前网络 TCP/UDP）选 peer，且要求近期新鲜样本（30 分钟）或探针延迟已知可达，陈旧僵尸不作落点；smart.go FasterPeerSiteCands 传全量存活 proxies（同 ExplorePickSite）不再截断 filtered，落点由既有前置逻辑进 filtered[0]/优选集前 3；NoteSlowPinSiteCands 同理只以存活候选为 peer。
 - ②高危吞账：singleDialContext 旧条件 `!Canceled && ctx.Err()==nil` 把 per-dial WithTimeout 的 DeadlineExceeded 全吞（Portland Reality 4 分钟 8 次 retry_switch 却 fail=0）。改 smartselect.ShouldRecordDialError：只父 ctx 主动 Canceled（含并行拨号输家取消）跳过记账，单次拨号超时必走 NoteDialError 冷却 + recordConnectionStats；UDP 路径同谓词。

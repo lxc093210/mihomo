@@ -99,8 +99,8 @@ func TestDialFailureCooldownHardFloor(t *testing.T) {
 			t.Fatalf("dead node metrics wrong: %+v", n)
 		}
 	}
-	// success clears cooldown
-	Record(Event{Group: "硅谷自动", Node: "Reality8443", FirstByteMs: 200, DownloadBytes: 1 << 20, DurationMs: 1000})
+	// success clears cooldown (r: connection dialed after cooldown imposed)
+	Record(Event{Group: "硅谷自动", Node: "Reality8443", Time: time.Now().Add(2 * time.Second), FirstByteMs: 200, DownloadBytes: 1 << 20, DurationMs: 1000})
 	if InCooldown("硅谷自动", "Reality8443") {
 		t.Fatal("success must clear cooldown")
 	}
@@ -199,9 +199,12 @@ func TestStallFalsePositiveAndDecay(t *testing.T) {
 		t.Fatal("2 consecutive real stalls must trigger cooldown")
 	}
 
-	// Sustained successes clear cooldown and decay historical stalls
+	// Sustained successes clear cooldown and decay historical stalls.
+	// r: successes must be connections dialed after the cooldown was
+	// imposed (Time-DurationMs > cooldownSetAt), hence future Time.
 	for i := 0; i < 10; i++ {
 		Record(Event{Group: "G", Node: "S", Host: "ok.example.com", Network: "tcp",
+			Time:        time.Now().Add(2 * time.Second),
 			FirstByteMs: 100, UploadBytes: 200, DownloadBytes: 4096, DurationMs: 500})
 	}
 	if InCooldown("G", "S") {
@@ -1068,11 +1071,63 @@ func TestQVersionFixes(t *testing.T) {
 	// different target is a different decision
 	logDecisionLocked(Decision{Time: now.Add(6 * time.Second), Group: "G", Site: "a.com",
 		From: "node-slow", To: "node-other", Reason: ReasonFasterPeer})
-	// after 15s window it logs again
-	logDecisionLocked(Decision{Time: now.Add(20 * time.Second), Group: "G", Site: "a.com",
+	// after the 60s faster_peer window (r) it logs again
+	logDecisionLocked(Decision{Time: now.Add(70 * time.Second), Group: "G", Site: "a.com",
 		From: "node-slow", To: "node-alive", Reason: ReasonFasterPeer})
 	mu.Unlock()
 	if got := len(Decisions(0)); got != 3 {
 		t.Fatalf("dedup decisions=%d want 3", got)
+	}
+}
+
+// r: pre-existing connection closing must not lift a fresh hard cooldown;
+// only a connection dialed after the cooldown was imposed may. Plus
+// faster_peer decision dedup window widened to 60s.
+func TestRVersionCooldownAndDedup(t *testing.T) {
+	Reset()
+	Configure(true, false, true, 8, 0)
+	NoteFailure("G", "node-a")
+	if !InCooldown("G", "node-a") {
+		t.Fatal("dial failure must cool node-a")
+	}
+	// old long connection (started 60s before cooldown) closes normally
+	Record(Event{Group: "G", Node: "node-a", Host: "a.com", Network: "tcp",
+		Time: time.Now(), FirstByteMs: 200, UploadBytes: 1,
+		DownloadBytes: 1 << 20, DurationMs: 60000})
+	if !InCooldown("G", "node-a") {
+		t.Fatal("pre-existing connection close must not lift cooldown")
+	}
+	mu.Lock()
+	cf := nodes[key("G", "node-a")].consecFails
+	mu.Unlock()
+	if cf != 1 {
+		t.Fatalf("consecFails=%d want 1 after old conn close", cf)
+	}
+	// new connection dialed after cooldown (fallback) succeeds: lifts it
+	Record(Event{Group: "G", Node: "node-a", Host: "a.com", Network: "tcp",
+		Time: time.Now().Add(2 * time.Second), FirstByteMs: 200, UploadBytes: 1,
+		DownloadBytes: 1 << 20, DurationMs: 1000})
+	if InCooldown("G", "node-a") {
+		t.Fatal("post-cooldown dial success must lift cooldown")
+	}
+	mu.Lock()
+	cf = nodes[key("G", "node-a")].consecFails
+	mu.Unlock()
+	if cf != 0 {
+		t.Fatalf("consecFails=%d want 0 after new conn success", cf)
+	}
+	// dedup windows: faster_peer 60s, other reasons 15s
+	Reset()
+	Configure(true, false, true, 8, 0)
+	now := time.Now()
+	mu.Lock()
+	logDecisionLocked(Decision{Time: now, Group: "G", From: "a", To: "b", Reason: ReasonFasterPeer})
+	logDecisionLocked(Decision{Time: now.Add(30 * time.Second), Group: "G", From: "a", To: "b", Reason: ReasonFasterPeer})
+	logDecisionLocked(Decision{Time: now, Group: "G", From: "a", To: "b", Reason: ReasonExplore})
+	logDecisionLocked(Decision{Time: now.Add(16 * time.Second), Group: "G", From: "a", To: "b", Reason: ReasonExplore})
+	logDecisionLocked(Decision{Time: now.Add(61 * time.Second), Group: "G", From: "a", To: "b", Reason: ReasonFasterPeer})
+	mu.Unlock()
+	if got := len(Decisions(0)); got != 4 {
+		t.Fatalf("dedup decisions=%d want 4 (fp@0, explore@0, explore@16, fp@61)", got)
 	}
 }

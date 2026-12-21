@@ -161,6 +161,7 @@ func loadState() {
 		a.decayLocked(now) // idle time since lastSeen decays stale counters
 		if now.Before(pn.CooldownUntil) {
 			a.cooldownUntil = pn.CooldownUntil
+			a.cooldownSetAt = now // r: restored cooldown; only post-restart dials lift it
 			a.consecFails = pn.ConsecFails
 		}
 		nodes[k] = a
