@@ -54,6 +54,10 @@ Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支�
 
 ## 更新日志
 
+### 已重装（2026-12-21 09:28，用户决定再优化一周观察）
+- 用户令把魔改内核装回去再优化一周。j 版 `alpha-smartselect-20261220j` 重新装入 `core/clash_meta`（本地 Go 1.26 重编验证版本串，部署包经文件存储中转、路由器 wget 拉取，机上无备份残留），Smart 覆写重开：smart_enable=1、core_type=Smart、auto_smart_switch=1（url-test 组转 smart 的开关，此前即为开）、LightGBM 关、数据收集关、容差 100、ASN 优先关。订阅、分流未改，踢断仍关。
+- 验证：`/version`=`alpha-smartselect-20261220j`，9 个自动组为 Smart 类型，`/smartselect/metrics` 有真实连接数据（kick 关），经代理 chatgpt 200、gstatic 204。观察 cron `smartselect-kernel-watch` 恢复每 6 小时，无异常静默。
+
 ### 已下机（2026-12-20 22:35，用户决定暂停、待继续研究）
 - 用户评估魔改内核还有很长的路要研究，令把 OpenClash 里的魔改内核删掉。已用 OpenClash 自带 `openclash_core.sh Smart` 下载官方 Smart 内核替换 `core/clash_meta`（脚本先下载、gzip 校验、解压到临时文件并 `-v` 验证后才替换），删除 `/etc/openclash/smartselect_state.json`，重启 OpenClash。订阅、分流、策略组未改动，Smart 覆写保持开。
 - 验证：`/version`=`alpha-smart-gdaf3ad0`（官方版），`/smartselect/metrics`=404（魔改 API 已消失），9 个自动组仍为 Smart 类型，经代理 chatgpt 200、gstatic 204，`core/` 只有官方 `clash_meta`、无魔改残留。仓库与源码保留，待研究成熟再上机。
