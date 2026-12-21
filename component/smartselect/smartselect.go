@@ -122,6 +122,17 @@ const (
 	failureHalfLife    = 6 * time.Hour
 	connectionHalfLife = 24 * time.Hour
 	cooldownOn         = 5 * time.Minute // base dial-failure cooldown, escalates x2, cap 30m
+	// m: slow-winner stickiness. A pinned/weighted winner whose real
+	// first-byte median trails the best sampled peer by >150ms for 5
+	// consecutive successful records releases its pin (at most once per
+	// 10m per node, anti ping-pong); selection then promotes the faster
+	// peer. Low-sample nodes (<3 successes) with a known probe delay get
+	// one exploration dial per group per 3m when the incumbent is slow.
+	slowPinGapMs       = 150.0
+	slowPinStreak      = 5
+	pinReleaseCooldown = 10 * time.Minute
+	exploreInterval    = 3 * time.Minute
+	exploreMinSamples  = 3
 )
 
 type nodeAgg struct {
@@ -140,6 +151,8 @@ type nodeAgg struct {
 	consecStalls  int64
 	successes     int64
 	lastFailNote  time.Time
+	slowStreak    int
+	lastPinRel    time.Time
 }
 
 type siteMem struct {
@@ -149,12 +162,13 @@ type siteMem struct {
 }
 
 var (
-	mu     sync.Mutex
-	ring   = make([]Event, 0, ringSize)
-	kicks  = make([]KickAudit, 0, 128)
-	nodes  = map[string]*nodeAgg{}
-	sites  = map[string]siteMem{}
-	events int64
+	mu        sync.Mutex
+	ring      = make([]Event, 0, ringSize)
+	kicks     = make([]KickAudit, 0, 128)
+	nodes     = map[string]*nodeAgg{}
+	sites     = map[string]siteMem{}
+	exploreAt = map[string]time.Time{} // group -> last exploration dial
+	events    int64
 )
 
 func key(group, node string) string      { return group + "\x00" + node }
@@ -719,6 +733,143 @@ func AdjustWeight(in ScoreInput) float64 {
 	return w
 }
 
+// bestPeerLocked returns the sampled peer (not exclude, not cooled) with
+// the lowest first-byte median in the group. Caller holds mu.
+func bestPeerLocked(group, exclude string, now time.Time) (string, float64, bool) {
+	best, bestMed := "", 0.0
+	for _, a := range nodes {
+		if a.group != group || a.node == exclude || len(a.firstByte) < exploreMinSamples {
+			continue
+		}
+		if now.Before(a.cooldownUntil) {
+			continue
+		}
+		if med := median(a.firstByte); med > 0 && (best == "" || med < bestMed) {
+			best, bestMed = a.node, med
+		}
+	}
+	return best, bestMed, best != ""
+}
+
+// NoteSlowPin is called after a successful record. It returns true when
+// the node's real first-byte median has trailed the best sampled peer by
+// >150ms for slowPinStreak consecutive records and the per-node release
+// cooldown has passed: the caller must drop the unwrap pin so the next
+// dial re-competes. Site-memory pins for the node are cleared here.
+// Anti ping-pong: medians (own >=5 samples, peer >=3), 5-record streak,
+// one release per node per 10m.
+func NoteSlowPin(group, node string) bool {
+	if !enabled.Load() {
+		return false
+	}
+	now := time.Now()
+	mu.Lock()
+	defer mu.Unlock()
+	a := nodes[key(group, node)]
+	if a == nil || len(a.firstByte) < 5 {
+		return false
+	}
+	_, peerMed, ok := bestPeerLocked(group, node, now)
+	if !ok || median(a.firstByte)-peerMed <= slowPinGapMs {
+		a.slowStreak = 0
+		return false
+	}
+	a.slowStreak++
+	if a.slowStreak < slowPinStreak || now.Sub(a.lastPinRel) < pinReleaseCooldown {
+		return false
+	}
+	a.slowStreak = 0
+	a.lastPinRel = now
+	for mk, sm := range sites {
+		if sm.node == node && strings.HasPrefix(mk, group+"\x00") {
+			delete(sites, mk)
+		}
+	}
+	markDirty()
+	return true
+}
+
+// FasterPeer returns a candidate (from names, typically the selected
+// list) whose sampled first-byte median beats the incumbent's by
+// >150ms, or "" if none. Selection-time promotion: releasing the pin
+// alone does not tilt traffic while stored weights still rank the slow
+// winner first.
+func FasterPeer(group, incumbent string, names []string) string {
+	if !enabled.Load() || incumbent == "" {
+		return ""
+	}
+	now := time.Now()
+	mu.Lock()
+	defer mu.Unlock()
+	inc := nodes[key(group, incumbent)]
+	if inc == nil || len(inc.firstByte) < 5 {
+		return ""
+	}
+	peer, peerMed, ok := bestPeerLocked(group, incumbent, now)
+	if !ok || median(inc.firstByte)-peerMed <= slowPinGapMs {
+		return ""
+	}
+	for _, n := range names {
+		if n == peer {
+			return peer
+		}
+	}
+	return ""
+}
+
+// ExplorePick returns a low-sample candidate worth one exploration dial,
+// or "". cands must be pre-filtered alive / UDP-capable / not cooled by
+// the caller. A candidate qualifies when it has <3 successes, a known
+// probe delay, and is plausibly much faster than the incumbent (probe
+// delay 150ms under the incumbent's real median, or 50ms under its
+// probe delay when no median exists). At most one pick per group per
+// exploreInterval; a failed exploration cools the node down via the
+// normal dial-failure path, a successful one builds its sample count
+// until it qualifies as a peer for FasterPeer/NoteSlowPin.
+func ExplorePick(group, incumbent string, incumbentDelay uint16, cands []Candidate) string {
+	if !enabled.Load() {
+		return ""
+	}
+	now := time.Now()
+	mu.Lock()
+	defer mu.Unlock()
+	if now.Sub(exploreAt[group]) < exploreInterval {
+		return ""
+	}
+	incMed := 0.0
+	if inc := nodes[key(group, incumbent)]; inc != nil && len(inc.firstByte) >= 5 {
+		incMed = median(inc.firstByte)
+	}
+	best, bestDelay := "", uint16(0)
+	for _, c := range cands {
+		if c.Name == incumbent || c.Cooled || !delayKnown(c.Delay) {
+			continue
+		}
+		if a := nodes[key(group, c.Name)]; a != nil {
+			if a.successes >= exploreMinSamples || now.Before(a.cooldownUntil) {
+				continue
+			}
+			// already sampled and not fast: stop exploring it
+			if len(a.firstByte) > 0 && incMed > 0 && median(a.firstByte) > incMed-slowPinGapMs {
+				continue
+			}
+		}
+		plausible := false
+		if incMed > 0 {
+			plausible = float64(c.Delay) < incMed-slowPinGapMs
+		} else if delayKnown(incumbentDelay) {
+			plausible = int(c.Delay)+50 < int(incumbentDelay)
+		}
+		if plausible && (best == "" || c.Delay < bestDelay) {
+			best, bestDelay = c.Name, c.Delay
+		}
+	}
+	if best != "" {
+		exploreAt[group] = now
+	}
+	return best
+}
+
 // ---- API snapshots ----
 
 type NodeMetrics struct {
@@ -814,6 +965,7 @@ func Reset() {
 	defer mu.Unlock()
 	ring, kicks = ring[:0], kicks[:0]
 	nodes, sites = map[string]*nodeAgg{}, map[string]siteMem{}
+	exploreAt = map[string]time.Time{}
 	events = 0
 	retries.Store(0)
 	retrySuccess.Store(0)

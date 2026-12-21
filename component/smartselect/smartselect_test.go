@@ -637,3 +637,66 @@ func TestLVersionFixes(t *testing.T) {
 		t.Fatal("downloaded or idle long connection must not be kicked")
 	}
 }
+
+func TestMVersionSlowPinAndExplore(t *testing.T) {
+	Reset()
+	Configure(true, false, true, 8, 0)
+	rec := func(node string, fb int64) {
+		Record(Event{Group: "G", Node: node, Host: "a.com", Network: "tcp",
+			FirstByteMs: fb, UploadBytes: 1, DownloadBytes: 1 << 20, DurationMs: 1000})
+	}
+	// slow winner 436ms x10, fast peer 167ms x5 (silicon-valley shape)
+	for i := 0; i < 10; i++ {
+		rec("slow", 436)
+	}
+	for i := 0; i < 5; i++ {
+		rec("fast", 167)
+	}
+	if got := FasterPeer("G", "slow", []string{"slow", "fast"}); got != "fast" {
+		t.Fatalf("FasterPeer=%q want fast", got)
+	}
+	if got := FasterPeer("G", "fast", []string{"fast", "slow"}); got != "" {
+		t.Fatalf("FasterPeer for fast incumbent=%q want empty", got)
+	}
+	// slow pin releases only after 5 consecutive slow records, then cooldown
+	for i := 0; i < 4; i++ {
+		if NoteSlowPin("G", "slow") {
+			t.Fatalf("released early at streak %d", i+1)
+		}
+	}
+	if !NoteSlowPin("G", "slow") {
+		t.Fatal("5th slow record must release pin")
+	}
+	for i := 0; i < 5; i++ {
+		if NoteSlowPin("G", "slow") {
+			t.Fatal("release cooldown must block re-release within 10m")
+		}
+	}
+	// exploration: unexplored 157ms candidate vs slow incumbent median 436
+	cands := []Candidate{{Name: "slow", Delay: 180}, {Name: "new", Delay: 157}, {Name: "far", Delay: 400}}
+	if got := ExplorePick("G", "slow", 180, cands); got != "new" {
+		t.Fatalf("ExplorePick=%q want new", got)
+	}
+	if got := ExplorePick("G", "slow", 180, cands); got != "" {
+		t.Fatalf("ExplorePick rate limit broken, got %q", got)
+	}
+	// fast incumbent: no exploration (fresh group state via Reset)
+	Reset()
+	Configure(true, false, true, 8, 0)
+	for i := 0; i < 6; i++ {
+		rec("fast", 167)
+	}
+	if got := ExplorePick("G", "fast", 170, []Candidate{{Name: "new", Delay: 157}}); got != "" {
+		t.Fatalf("explore against fast incumbent=%q want empty", got)
+	}
+	// sampled-slow low-sample node stops being explored
+	Reset()
+	Configure(true, false, true, 8, 0)
+	for i := 0; i < 10; i++ {
+		rec("slow", 436)
+	}
+	rec("new", 500)
+	if got := ExplorePick("G", "slow", 180, []Candidate{{Name: "new", Delay: 157}}); got != "" {
+		t.Fatalf("sampled-slow node explored again: %q", got)
+	}
+}
