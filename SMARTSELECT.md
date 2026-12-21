@@ -1,6 +1,6 @@
-# mihomo-smartselect 魔改内核
+# 灵犀（lingxi）— mihomo-smartselect 魔改内核
 
-Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支，基于 MetaCubeX/mihomo），只跟 Alpha 分支。
+Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支，基于 MetaCubeX/mihomo），只跟 Alpha 分支。2026-12-21 起内核名定为「灵犀」，版本串 `lingxi-日期+字母`（此前为 `alpha-smartselect-日期+字母`）；代码包名 `component/smartselect` 保留不变。
 目标：把「节点智选」的评分与踢断逻辑搬进内核，拿到真实连接数据，实现 Surge 式选节点。选节点标准：只看速度和稳定，倍率不考虑。
 
 ## 功能特点
@@ -55,6 +55,10 @@ Fork 自 [vernesong/mihomo](https://github.com/vernesong/mihomo)（Smart 分支�
 5. 选节点问题不许以「关 Smart 覆写」代替修内核。
 
 ## 更新日志
+
+### lingxi-20261221n（2026-12-21，内核改名灵犀）
+- 用户定名「灵犀」，版本串由 `alpha-smartselect-20261221n` 改为 `lingxi-20261221n`（ldflags 注入 constant.Version），后续版本沿用 `lingxi-日期+字母`。纯改名，不改任何逻辑；包名 smartselect、API 路径 /smartselect/*、配置键 smartselect-* 保留不变。注意：OpenClash Smart 模式启动时校验 `$CLASH -v | grep smart`，版本串不含 smart 会误判未装 Smart 内核并自动下载官方版覆盖——编译时须同时 ldflags 注入 `constant.BuildTime=smart` 让 `-v` 输出含 smart（/version 仍为 lingxi 串），首装即踩此坑被官方 alpha-smart 覆盖、补注入后恢复。
+- 验证：重编部署 core/clash_meta 重启，`/version`=`lingxi-20261221n`，metrics 正常 kick 关，chatgpt 200、gstatic 204，机上无备份/tmp 残留。
 
 ### alpha-smartselect-20261221n（2026-12-21，对齐 Surge Smart 3.0 三项通用能力）
 - ①首 512KB 突发耗时：smart.go 新增 burstConn/burstPacketConn 钩子（零协议层改动），atomic 累计下行、首次跨 512KB CAS 记 burstMs，跨过后 wrapper 可被 copy 引擎剥离恢复 splice；Record 只收下载>=512KB 且未失败的样本，每节点中位数进 AdjustWeight：惩罚=min(burstMed-首字节中位, 1200)*0.25，上限 300ms 有效延迟——BurstMs 含首字节等待，只罚增量传输不双罚（100ms 首字节/2s 突发罚 300ms，100/300ms 罚 50ms）；metrics 新增 burstMedianMs/burstSamples，样本随 state 持久化。边播边下长尾不跨阈值天然不采样。
